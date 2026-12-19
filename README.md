@@ -1,0 +1,2 @@
+# EasySendCore
+Easy Send Core
