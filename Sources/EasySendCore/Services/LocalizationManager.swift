@@ -230,7 +230,7 @@ public final class LocalizationManager: ObservableObject {
         ],
         "会话": [
             "zh-Hans": "会话",
-            "en": "Chats"
+            "en": "Conversations"
         ],
         "画板": [
             "zh-Hans": "画板",
@@ -450,7 +450,7 @@ public final class LocalizationManager: ObservableObject {
         ],
         "删除会话记录": [
             "zh-Hans": "删除会话记录",
-            "en": "Delete Chat History"
+            "en": "Delete Conversation History"
         ],
         "删除记录": [
             "zh-Hans": "删除记录",
@@ -500,7 +500,7 @@ public final class LocalizationManager: ObservableObject {
         ],
         "正在同步会话记录...": [
             "zh-Hans": "正在同步会话记录...",
-            "en": "Syncing chat history..."
+            "en": "Syncing conversation history..."
         ],
         "更多操作": [
             "zh-Hans": "更多操作",
@@ -618,13 +618,17 @@ public final class LocalizationManager: ObservableObject {
             "zh-Hans": "解锁超大文件极速流式互传",
             "en": "Unlock Ultra-Large File Streaming"
         ],
-        "解锁 500MB ~ 2GB 传输": [
-            "zh-Hans": "解锁 500MB ~ 2GB 传输",
-            "en": "Unlock 500MB ~ 2GB Transfers"
+        "免费 500MB → Pro会员解锁至 10GB": [
+            "zh-Hans": "免费 500MB → Pro会员解锁至 10GB",
+            "en": "Free 500MB → Pro unlocks up to 10GB"
         ],
-        "解锁 500MB~2GB 超大文件流式互传 · 一次买断": [
-            "zh-Hans": "解锁 500MB~2GB 超大文件流式互传 · 一次买断",
-            "en": "Unlock 500MB~2GB ultra-large file streaming · One-time purchase"
+        "免费 500MB → Pro会员解锁至 10GB · 一次买断": [
+            "zh-Hans": "免费 500MB → Pro会员解锁至 10GB · 一次买断",
+            "en": "Free 500MB → Pro unlocks up to 10GB · One-time purchase"
+        ],
+        "已解锁至 10GB 超大文件流式互传 · 永久买断": [
+            "zh-Hans": "已解锁至 10GB 超大文件流式互传 · 永久买断",
+            "en": "Unlocked up to 10GB ultra-large file streaming · Lifetime"
         ],
         "¥68.00 / $9.99 永久买断": [
             "zh-Hans": "¥68.00 / $9.99 永久买断",
@@ -670,17 +674,21 @@ public final class LocalizationManager: ObservableObject {
             "zh-Hans": "仅发送端需购买，任意接收端无论是免费版均可正常全量接收",
             "en": "Only sender needs Pro; receivers can receive large files for free"
         ],
-        "当前文件已超过免费版 500 MB 上限，升级解锁 2GB 极速流式互传": [
-            "zh-Hans": "当前文件已超过免费版 500 MB 上限，升级解锁 2GB 极速流式互传",
-            "en": "Current file exceeds 500 MB free limit. Upgrade to unlock 2GB high-speed streaming"
+        "当前文件已超过免费版 500 MB 上限，升级 Pro 会员解锁至 10GB 极速流式互传": [
+            "zh-Hans": "当前文件已超过免费版 500 MB 上限，升级 Pro 会员解锁至 10GB 极速流式互传",
+            "en": "Current file exceeds 500 MB free limit. Upgrade to Pro to unlock up to 10GB high-speed streaming"
         ],
         "当前文件体积为 %@，免费版单文件上限为 500 MB": [
             "zh-Hans": "当前文件体积为 %@，免费版单文件上限为 500 MB",
             "en": "Current file size is %@. Free tier limit is 500 MB"
         ],
-        "单文件传输上限为 2GB，超限文件无法通过局域网流式发送 (%@)": [
-            "zh-Hans": "单文件传输上限为 2GB，超限文件无法通过局域网流式发送 (%@)",
-            "en": "Single file limit is 2GB. Oversized file cannot be streamed over LAN (%@)"
+        "单文件传输上限为 10GB，超限文件无法通过局域网流式发送 (%@)": [
+            "zh-Hans": "单文件传输上限为 10GB，超限文件无法通过局域网流式发送 (%@)",
+            "en": "Single file limit is 10GB. Oversized file cannot be streamed over LAN (%@)"
+        ],
+        "单文件传输上限为 10GB，超限文件无法发送 (%@)": [
+            "zh-Hans": "单文件传输上限为 10GB，超限文件无法发送 (%@)",
+            "en": "Single file limit is 10GB. Cannot send oversized file (%@)."
         ],
         "已成功验证您的购买记录，EasySend Pro 终身权益已激活！": [
             "zh-Hans": "已成功验证您的购买记录，EasySend Pro 终身权益已激活！",
@@ -714,13 +722,13 @@ public final class LocalizationManager: ObservableObject {
             "zh-Hans": "商业买断与 Pro 权益条款",
             "en": "Commercial Purchase & Pro Terms"
         ],
-        "1. 购买 EasySend Pro 终身版是对独立开发者的商业赞助，用于解锁大文件流式互传（500MB ~ 2GB）。\n2. 该购买绝不限制本软件基础功能的开源自由与分发权利。\n3. 买断凭据由 Apple StoreKit 2 权威签名并在全家设备间自动激活共享。": [
-            "zh-Hans": "1. 购买 EasySend Pro 终身版是对独立开发者的商业赞助，用于解锁大文件流式互传（500MB ~ 2GB）。\n2. 该购买绝不限制本软件基础功能的开源自由与分发权利。\n3. 买断凭据由 Apple StoreKit 2 权威签名并在全家设备间自动激活共享。",
-            "en": "1. Purchasing EasySend Pro Lifetime is a commercial sponsorship to unlock large file streaming (500MB ~ 2GB).\n2. This purchase does not restrict the open source freedom or distribution rights of the software.\n3. The purchase receipt is signed by Apple StoreKit 2 and shared across family devices."
+        "1. 购买 EasySend Pro 终身版是对独立开发者的商业赞助，用于解锁大文件流式互传（免费 500MB → Pro会员解锁至 10GB）。\n2. 该购买绝不限制本软件基础功能的开源自由与分发权利。\n3. 买断凭据由 Apple StoreKit 2 权威签名并在全家设备间自动激活共享。": [
+            "zh-Hans": "1. 购买 EasySend Pro 终身版是对独立开发者的商业赞助，用于解锁大文件流式互传（免费 500MB → Pro会员解锁至 10GB）。\n2. 该购买绝不限制本软件基础功能的开源自由与分发权利。\n3. 买断凭据由 Apple StoreKit 2 权威签名并在全家设备间自动激活共享。",
+            "en": "1. Purchasing EasySend Pro Lifetime is a commercial sponsorship to unlock large file streaming (Free 500MB → Pro unlocks up to 10GB).\n2. This purchase does not restrict the open source freedom or distribution rights of the software.\n3. The purchase receipt is signed by Apple StoreKit 2 and shared across family devices."
         ],
-        "1. 购买 EasySend Pro 终身版是对独立开发者的商业赞助，用于解锁大文件极速流式互传（500MB ~ 2GB）。\n2. 该购买不限制任何基础功能的开源自由与分发权利。\n3. 买断凭据由 Apple StoreKit 2 权威签名并在全家共享设备间自动同步激活。": [
-            "zh-Hans": "1. 购买 EasySend Pro 终身版是对独立开发者的商业赞助，用于解锁大文件极速流式互传（500MB ~ 2GB）。\n2. 该购买不限制任何基础功能的开源自由与分发权利。\n3. 买断凭据由 Apple StoreKit 2 权威签名并在全家共享设备间自动同步激活。",
-            "en": "1. Purchasing EasySend Pro Lifetime is a commercial sponsorship to unlock large file streaming (500MB ~ 2GB).\n2. This purchase does not restrict the open source freedom or distribution rights of the software.\n3. The purchase receipt is signed by Apple StoreKit 2 and synced across family devices."
+        "1. 购买 EasySend Pro 终身版是对独立开发者的商业赞助，用于解锁大文件极速流式互传（免费 500MB → Pro会员解锁至 10GB）。\n2. 该购买不限制任何基础功能的开源自由与分发权利。\n3. 买断凭据由 Apple StoreKit 2 权威签名并在全家共享设备间自动同步激活。": [
+            "zh-Hans": "1. 购买 EasySend Pro 终身版是对独立开发者的商业赞助，用于解锁大文件极速流式互传（免费 500MB → Pro会员解锁至 10GB）。\n2. 该购买不限制任何基础功能的开源自由与分发权利。\n3. 买断凭据由 Apple StoreKit 2 权威签名并在全家共享设备间自动同步激活。",
+            "en": "1. Purchasing EasySend Pro Lifetime is a commercial sponsorship to unlock large file streaming (Free 500MB → Pro unlocks up to 10GB).\n2. This purchase does not restrict the open source freedom or distribution rights of the software.\n3. The purchase receipt is signed by Apple StoreKit 2 and synced across family devices."
         ],
         "EasySend 严格基于 GNU General Public License v3.0 (GPL-3.0) 协议开源。在遵守开源协议的前提下，所有用户享有自由使用、修改和分发软件的权利。": [
             "zh-Hans": "EasySend 严格基于 GNU General Public License v3.0 (GPL-3.0) 协议开源。在遵守开源协议的前提下，所有用户享有自由使用、修改和分发软件的权利。",
@@ -752,9 +760,9 @@ public final class LocalizationManager: ObservableObject {
             "zh-Hans": "自动化与流转体验",
             "en": "Automation & Experience"
         ],
-        "接收普通聊天消息自动写入系统剪贴板": [
-            "zh-Hans": "接收普通聊天消息自动写入系统剪贴板",
-            "en": "Automatically copy incoming chat messages to clipboard"
+        "接收普通会话消息自动写入系统剪贴板": [
+            "zh-Hans": "接收普通会话消息自动写入系统剪贴板",
+            "en": "Automatically copy incoming conversation messages to clipboard"
         ],
         "存储与缓存管理": [
             "zh-Hans": "存储与缓存管理",

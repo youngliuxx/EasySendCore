@@ -206,8 +206,8 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
     /// 单块流式传输分块大小严格锁定 256KB (262,144 字节)
     public static let chunkSize: Int = 262_144
 
-    /// 单文件硬限制上限: 2GB (2,147,483,648 字节)
-    public static let hardLimitBytes: Int64 = 2_147_483_648
+    /// 单文件硬限制上限: 10GB (10,737,418,240 字节)
+    public static let hardLimitBytes: Int64 = 10_737_418_240
 
     /// 底层沙盒基路径
     public let baseDirectory: URL
@@ -372,7 +372,7 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             throw error
         }
 
-        // 单文件超过 2GB 硬限制拦截 (NFR 5.3)
+        // 单文件超过 10GB 硬限制拦截 (NFR 5.3)
         if fileSize > Self.hardLimitBytes {
             let error = EasySendError.hardLimitExceeded(size: fileSize)
             broadcast(.failed(sessionId: sessionId, error: error.localizedDescription))
@@ -483,7 +483,7 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
     // MARK: - 接收端管道 (ChunkWriter 边收边写 .tmp & 异常抹除 & 原子落盘)
 
     public func handleIncomingStart(payload: FileTransferDTO.FileStartPayload) async throws {
-        // 1. 单文件超过 2GB 硬限制阻断 (NFR 5.3)
+        // 1. 单文件超过 10GB 硬限制阻断 (NFR 5.3)
         if payload.fileSize > Self.hardLimitBytes {
             let error = EasySendError.hardLimitExceeded(size: payload.fileSize)
             broadcast(.failed(sessionId: payload.sessionId, error: error.localizedDescription))

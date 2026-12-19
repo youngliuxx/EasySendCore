@@ -10,8 +10,8 @@ public enum CommercialConstants {
     /// 免费版单文件传输体积上限: 500MB (524,288,000 bytes)
     public static let freeMaxFileSizeBytes: Int64 = 524_288_000
 
-    /// Pro 版单文件传输体积上限: 2GB (2,147,483,648 bytes)
-    public static let proMaxFileSizeBytes: Int64 = 2_147_483_648
+    /// Pro 版单文件传输体积上限: 10GB (10,737,418,240 bytes)
+    public static let proMaxFileSizeBytes: Int64 = 10_737_418_240
 
     /// Keychain 中记录 Pro 激活状态的 Account Key
     public static let keychainProUnlockedKey = "com.easysend.pro.unlocked"
@@ -45,9 +45,9 @@ public enum EasySendError: LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .hardLimitExceeded(let size):
-            return "单文件传输上限为 2GB，超限文件无法通过局域网流式发送 (\(size) 字节)"
+            return "单文件传输上限为 10GB，超限文件无法通过局域网流式发送 (\(size) 字节)"
         case .fileExceedsProLimit(let size):
-            return "当前版本建议传输 2GB 以内文件 (\(size) 字节)"
+            return "当前版本建议传输 10GB 以内文件 (\(size) 字节)"
         case .fileExceedsFreeLimit(let size):
             return "文件超过 500MB 免费上限，需开通 EasySend Pro (\(size) 字节)"
         case .paywallRequired(let size):
@@ -89,7 +89,7 @@ public protocol ProCapabilityProviding: Sendable {
     /// 当前是否已解锁 Pro 会员买断权益
     var isProUnlocked: Bool { get }
 
-    /// 单文件传输体积硬上限 (免费版: 524,288,000 bytes / 500MB; Pro版: 2_147_483_648 bytes / 2GB)
+    /// 单文件传输体积硬上限 (免费版: 524,288,000 bytes / 500MB; Pro版: 10,737,418,240 bytes / 10GB)
     var maxFileSizeBytes: Int64 { get }
 
     /// 触发 Pro 会员买断购买流程
@@ -124,7 +124,7 @@ extension ProCapabilityProviding {
 /// - Parameters:
 ///   - fileSizeBytes: 待发送文件体积 (字节)
 ///   - provider: 商业化能力提供者
-/// - Throws: 超过 2GB 抛 hardLimit 错误 (`EasySendError.hardLimitExceeded`)，免费用户超 500MB 抛 `EasySendError.fileExceedsFreeLimit`
+/// - Throws: 超过 10GB 抛 hardLimit 错误 (`EasySendError.hardLimitExceeded`)，免费用户超 500MB 抛 `EasySendError.fileExceedsFreeLimit`
 public func checkTransferAllowed(fileSizeBytes: Int64, provider: ProCapabilityProviding) throws {
     // 1. 全局物理硬上限优先拦截 (无论是否 Pro)
     if fileSizeBytes > CommercialConstants.proMaxFileSizeBytes {

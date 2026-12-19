@@ -6,13 +6,13 @@ import CryptoKit
 /// 架构契约 (ADR-05 & NFR 5.2):
 /// 1. 基于 FileHandle 流式以固定 256KB (262,144 字节) 步进读取文件切片；
 /// 2. SHA-256 增量流式计算，绝不对大文件执行全量 `Data(contentsOf:)` 读取，从物理上杜绝 OOM 崩溃；
-/// 3. 单文件体积硬上限拦截 (2GB = 2,147,483,648 字节)，超限即刻阻断。
+/// 3. 单文件体积硬上限拦截 (10GB = 10,737,418,240 字节)，超限即刻阻断。
 public final class ChunkReader: Sendable {
     /// 单块流式切片基准大小: 256KB (262,144 字节)
     public static let defaultChunkSize: Int = 262_144
 
-    /// 单文件硬限制上限: 2GB (2,147,483,648 字节)
-    public static let hardLimitBytes: Int64 = 2_147_483_648
+    /// 单文件硬限制上限: 10GB (10,737,418,240 字节)
+    public static let hardLimitBytes: Int64 = 10_737_418_240
 
     /// 待读取的文件 URL
     public let fileURL: URL
@@ -46,7 +46,7 @@ public final class ChunkReader: Sendable {
     /// - Parameters:
     ///   - fileURL: 目标文件本地 URL
     ///   - chunkSize: 每次读取的切片字节数，默认为 256KB
-    /// - Throws: 文件不存在抛 `securitySandboxDenied`，超过 2GB 抛 `hardLimitExceeded`
+    /// - Throws: 文件不存在抛 `securitySandboxDenied`，超过 10GB 抛 `hardLimitExceeded`
     public init(fileURL: URL, chunkSize: Int = defaultChunkSize) throws {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             throw EasySendError.securitySandboxDenied
@@ -57,7 +57,7 @@ public final class ChunkReader: Sendable {
             throw EasySendError.securitySandboxDenied
         }
 
-        // 单文件超过 2GB 硬限制拦截
+        // 单文件超过 10GB 硬限制拦截
         if size > Self.hardLimitBytes {
             throw EasySendError.hardLimitExceeded(size: size)
         }

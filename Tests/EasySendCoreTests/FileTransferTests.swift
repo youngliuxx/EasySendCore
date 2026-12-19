@@ -275,15 +275,15 @@ final class FileTransferTests: XCTestCase {
         )
     }
 
-    // MARK: - 3. 异常边界 2 测试 (Abnormal Boundary 2: 2GB Hard Limit Quota)
+    // MARK: - 3. 异常边界 2 测试 (Abnormal Boundary 2: 10GB Hard Limit Quota)
 
-    /// 异常边界 2：单文件超过 2GB (2,147,483,648 字节) 硬限制时抛出 hardLimitExceeded 错误并阻断 (发送端拦截)
-    func testAbnormalBoundary2_SenderOver2GBFile_ThrowsHardLimitExceeded() async throws {
-        let senderBase = tempDir.appendingPathComponent("Sender2GB")
+    /// 异常边界 2：单文件超过 10GB (10,737,418,240 字节) 硬限制时抛出 hardLimitExceeded 错误并阻断 (发送端拦截)
+    func testAbnormalBoundary2_SenderOver10GBFile_ThrowsHardLimitExceeded() async throws {
+        let senderBase = tempDir.appendingPathComponent("Sender10GB")
         let pipeline = FileTransferPipeline(baseDirectory: senderBase)
 
-        // 构造逻辑大小为 2.5GB (2,500,000,000 字节) 的稀疏大文件
-        let oversizedBytes: Int64 = 2_500_000_000
+        // 构造逻辑大小为 10.5GB 的稀疏大文件
+        let oversizedBytes: Int64 = 10_737_418_240 + 512 * 1024 * 1024
         let largeFile = try createSparseTestFile(named: "oversized_movie.mkv", logicalSize: oversizedBytes)
         let messageId = UUID()
 
@@ -298,7 +298,7 @@ final class FileTransferTests: XCTestCase {
                     await recorder.record(messageId: messageId, type: frame.type)
                 }
             )
-            XCTFail("超过 2GB 的文件必须被拦截，严禁发起流式传输")
+            XCTFail("超过 10GB 的文件必须被拦截，严禁发起流式传输")
         } catch {
             guard case let EasySendError.hardLimitExceeded(size) = error else {
                 XCTFail("预期抛出 EasySendError.hardLimitExceeded，实际收到: \(error)")
@@ -312,10 +312,10 @@ final class FileTransferTests: XCTestCase {
         XCTAssertTrue(frames.isEmpty, "超限文件在排队初期即被拦截，严禁下发任何协议帧")
     }
 
-    /// 异常边界 2：ChunkReader 构造超 2GB 文件时立即抛出 hardLimitExceeded 错误
-    func testAbnormalBoundary2_ChunkReaderOver2GB_ThrowsHardLimitExceeded() throws {
-        let oversizedBytes: Int64 = 2_500_000_000
-        let largeFile = try createSparseTestFile(named: "chunk_reader_2_5gb.bin", logicalSize: oversizedBytes)
+    /// 异常边界 2：ChunkReader 构造超 10GB 文件时立即抛出 hardLimitExceeded 错误
+    func testAbnormalBoundary2_ChunkReaderOver10GB_ThrowsHardLimitExceeded() throws {
+        let oversizedBytes: Int64 = 10_737_418_240 + 512 * 1024 * 1024
+        let largeFile = try createSparseTestFile(named: "chunk_reader_10_5gb.bin", logicalSize: oversizedBytes)
 
         XCTAssertThrowsError(try ChunkReader(fileURL: largeFile)) { error in
             guard case let EasySendError.hardLimitExceeded(size) = error else {
@@ -326,29 +326,29 @@ final class FileTransferTests: XCTestCase {
         }
     }
 
-    /// 异常边界 2：接收端收到超 2GB 大小声明时，handleIncomingStart 即刻抛出 hardLimitExceeded 错误阻断
-    func testAbnormalBoundary2_ReceiverOver2GBPayload_ThrowsHardLimitExceeded() async throws {
-        let receiverBase = tempDir.appendingPathComponent("Receiver2GB")
+    /// 异常边界 2：接收端收到超 10GB 大小声明时，handleIncomingStart 即刻抛出 hardLimitExceeded 错误阻断
+    func testAbnormalBoundary2_ReceiverOver10GBPayload_ThrowsHardLimitExceeded() async throws {
+        let receiverBase = tempDir.appendingPathComponent("Receiver10GB")
         let pipeline = FileTransferPipeline(baseDirectory: receiverBase)
 
         let sessionId = UUID()
         let messageId = UUID()
-        let oversizedBytes: Int64 = 2_500_000_000 // 2.5GB
+        let oversizedBytes: Int64 = 10_737_418_240 + 512 * 1024 * 1024 // 10.5GB
 
         let oversizedStartPayload = FileTransferDTO.FileStartPayload(
             sessionId: sessionId,
             messageId: messageId,
             senderDeviceId: "attacker-device",
             senderName: "Attacker",
-            fileName: "bomb_2_5gb.iso",
+            fileName: "bomb_10_5gb.iso",
             fileSize: oversizedBytes,
             isImage: false,
-            totalChunks: 10000
+            totalChunks: 43008
         )
 
         do {
             try await pipeline.handleIncomingStart(payload: oversizedStartPayload)
-            XCTFail("接收端在收到声明超 2GB 的文件时必须抛错阻断")
+            XCTFail("接收端在收到声明超 10GB 的文件时必须抛错阻断")
         } catch {
             guard case let EasySendError.hardLimitExceeded(size) = error else {
                 XCTFail("预期抛出 EasySendError.hardLimitExceeded，实际收到: \(error)")
@@ -362,11 +362,11 @@ final class FileTransferTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmpFile.path), "超限阻断后不得创建任何临时文件")
     }
 
-    /// 异常边界 2：ChunkWriter 传入超过 2GB 的 expectedFileSize 时抛出 hardLimitExceeded
-    func testAbnormalBoundary2_ChunkWriterOver2GB_ThrowsHardLimitExceeded() async throws {
-        let tempDirURL = tempDir.appendingPathComponent("CW2GBTemp")
-        let destDirURL = tempDir.appendingPathComponent("CW2GBDest")
-        let oversizedBytes: Int64 = 2_147_483_649 // 2GB + 1 字节
+    /// 异常边界 2：ChunkWriter 传入超过 10GB 的 expectedFileSize 时抛出 hardLimitExceeded
+    func testAbnormalBoundary2_ChunkWriterOver10GB_ThrowsHardLimitExceeded() async throws {
+        let tempDirURL = tempDir.appendingPathComponent("CW10GBTemp")
+        let destDirURL = tempDir.appendingPathComponent("CW10GBDest")
+        let oversizedBytes: Int64 = 10_737_418_241 // 10GB + 1 字节
 
         XCTAssertThrowsError(
             try ChunkWriter(

@@ -39,55 +39,55 @@ final class CommercialTests: XCTestCase {
         }
     }
 
-    // MARK: - 2. 正常流：激活 Pro 状态下单文件上限为 2,147,483,648 字节 (2GB)
+    // MARK: - 2. 正常流：激活 Pro 状态下单文件上限为 10,737,418,240 字节 (10GB)
 
     func testProTierTransferLimits_CommunityProvider() {
         let provider = CommunityProProvider(isProUnlocked: true)
 
         XCTAssertTrue(provider.isProUnlocked, "已激活 Pro 状态")
-        XCTAssertEqual(provider.maxFileSizeBytes, 2_147_483_648, "Pro 版单文件上限必须严格为 2,147,483,648 字节 (2GB)")
+        XCTAssertEqual(provider.maxFileSizeBytes, 10_737_418_240, "Pro 版单文件上限必须严格为 10,737,418,240 字节 (10GB)")
 
         let mb600: Int64 = 600 * 1024 * 1024
         let gb1: Int64 = 1024 * 1024 * 1024
-        let gb2: Int64 = 2_147_483_648
-        let gb2Plus1: Int64 = 2_147_483_649
-        let gb3: Int64 = 3 * 1024 * 1024 * 1024
+        let gb10: Int64 = 10_737_418_240
+        let gb10Plus1: Int64 = 10_737_418_241
+        let gb11: Int64 = 11 * 1024 * 1024 * 1024
 
-        // 600MB、1GB、2GB 允许传输
+        // 600MB、1GB、10GB 允许传输
         XCTAssertNoThrow(try checkTransferAllowed(fileSizeBytes: mb600, provider: provider))
         XCTAssertNoThrow(try checkTransferAllowed(fileSizeBytes: gb1, provider: provider))
-        XCTAssertNoThrow(try checkTransferAllowed(fileSizeBytes: gb2, provider: provider))
+        XCTAssertNoThrow(try checkTransferAllowed(fileSizeBytes: gb10, provider: provider))
 
-        // 2GB + 1 字节必须抛出 hardLimitExceeded 错误
-        XCTAssertThrowsError(try checkTransferAllowed(fileSizeBytes: gb2Plus1, provider: provider)) { error in
+        // 10GB + 1 字节必须抛出 hardLimitExceeded 错误
+        XCTAssertThrowsError(try checkTransferAllowed(fileSizeBytes: gb10Plus1, provider: provider)) { error in
             guard case let EasySendError.hardLimitExceeded(size) = error else {
                 XCTFail("预期抛出 EasySendError.hardLimitExceeded，实际收到: \(error)")
                 return
             }
-            XCTAssertEqual(size, gb2Plus1)
+            XCTAssertEqual(size, gb10Plus1)
         }
 
-        // 3GB 必须抛出 hardLimitExceeded 错误
-        XCTAssertThrowsError(try checkTransferAllowed(fileSizeBytes: gb3, provider: provider)) { error in
+        // 11GB 必须抛出 hardLimitExceeded 错误
+        XCTAssertThrowsError(try checkTransferAllowed(fileSizeBytes: gb11, provider: provider)) { error in
             guard case let EasySendError.hardLimitExceeded(size) = error else {
                 XCTFail("预期抛出 EasySendError.hardLimitExceeded，实际收到: \(error)")
                 return
             }
-            XCTAssertEqual(size, gb3)
+            XCTAssertEqual(size, gb11)
         }
     }
 
     func testHardLimitPrecedenceOverFreeLimit() {
         let freeProvider = CommunityProProvider(isProUnlocked: false)
-        let gb2Plus1: Int64 = 2_147_483_649
+        let gb10Plus1: Int64 = 10_737_418_241
 
-        // 即使是免费用户，超过 2GB 物理硬上限也必须优先抛出 hardLimitExceeded 而不是 fileExceedsFreeLimit
-        XCTAssertThrowsError(try checkTransferAllowed(fileSizeBytes: gb2Plus1, provider: freeProvider)) { error in
+        // 即使是免费用户，超过 10GB 物理硬上限也必须优先抛出 hardLimitExceeded 而不是 fileExceedsFreeLimit
+        XCTAssertThrowsError(try checkTransferAllowed(fileSizeBytes: gb10Plus1, provider: freeProvider)) { error in
             guard case let EasySendError.hardLimitExceeded(size) = error else {
                 XCTFail("预期优先触发全局硬限制 hardLimitExceeded，实际收到: \(error)")
                 return
             }
-            XCTAssertEqual(size, gb2Plus1)
+            XCTAssertEqual(size, gb10Plus1)
         }
     }
 
@@ -101,7 +101,7 @@ final class CommercialTests: XCTestCase {
         // 动态设置为 true
         provider.setProUnlocked(true)
         XCTAssertTrue(provider.isProUnlocked)
-        XCTAssertEqual(provider.maxFileSizeBytes, 2_147_483_648)
+        XCTAssertEqual(provider.maxFileSizeBytes, 10_737_418_240)
 
         // 动态改回 false
         provider.setProUnlocked(false)
@@ -155,22 +155,22 @@ final class CommercialTests: XCTestCase {
         XCTAssertTrue(isUserAfter)
 
         let maxBytesAfter = await provider.maxAllowedFileBytes
-        XCTAssertEqual(maxBytesAfter, 2_147_483_648)
+        XCTAssertEqual(maxBytesAfter, 10_737_418_240)
     }
 
     func testEasySendErrorDescriptionsAndEquatable() {
-        let err1 = EasySendError.hardLimitExceeded(size: 2_500_000_000)
+        let err1 = EasySendError.hardLimitExceeded(size: 11_000_000_000)
         let err2 = EasySendError.fileExceedsFreeLimit(size: 600_000_000)
         let err3 = EasySendError.purchaseCancelled
         let err4 = EasySendError.purchaseFailed("凭证失效")
 
-        XCTAssertTrue(err1.errorDescription?.contains("2GB") == true)
+        XCTAssertTrue(err1.errorDescription?.contains("10GB") == true)
         XCTAssertTrue(err2.errorDescription?.contains("500MB") == true)
         XCTAssertEqual(err3.errorDescription, "购买已取消")
         XCTAssertEqual(err4.errorDescription, "支付失败: 凭证失效")
 
-        XCTAssertEqual(err1, EasySendError.hardLimitExceeded(size: 2_500_000_000))
-        XCTAssertNotEqual(err1, EasySendError.hardLimitExceeded(size: 3_000_000_000))
+        XCTAssertEqual(err1, EasySendError.hardLimitExceeded(size: 11_000_000_000))
+        XCTAssertNotEqual(err1, EasySendError.hardLimitExceeded(size: 12_000_000_000))
         XCTAssertEqual(err3, EasySendError.purchaseCancelled)
     }
 }

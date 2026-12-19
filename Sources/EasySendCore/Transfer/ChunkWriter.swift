@@ -8,13 +8,13 @@ import CryptoKit
 /// 2. 流式将收到的 256KB 分片直接 append 写入沙盒 `.tmp` 临时文件；
 /// 3. 全部收到后计算总 SHA-256 校验和，校验一致后原子重命名/移动至最终媒体目录；
 /// 4. 异常中断与主动取消物理清理 (Zero Residue)：发生取消或异常时，立即物理擦除 `.tmp` 分片，沙盒零碎片残留；
-/// 5. 单文件超过 2GB 硬限制时抛出 `hardLimitExceeded` 错误并阻断。
+/// 5. 单文件超过 10GB 硬限制时抛出 `hardLimitExceeded` 错误并阻断。
 public actor ChunkWriter {
     /// 单块流式切片基准大小: 256KB (262,144 字节)
     public static let defaultChunkSize: Int = 262_144
 
-    /// 单文件硬限制上限: 2GB (2,147,483,648 字节)
-    public static let hardLimitBytes: Int64 = 2_147_483_648
+    /// 单文件硬限制上限: 10GB (10,737,418,240 字节)
+    public static let hardLimitBytes: Int64 = 10_737_418_240
 
     /// 传输会话标识
     public let sessionId: UUID
@@ -64,7 +64,7 @@ public actor ChunkWriter {
     ///   - totalChunks: 声明的分块总数
     ///   - tempDirectory: 临时分片缓存目录
     ///   - destinationDirectory: 最终落盘目标目录
-    /// - Throws: 超过 2GB 抛 `hardLimitExceeded`，沙盒操作受限抛 `securitySandboxDenied`
+    /// - Throws: 超过 10GB 抛 `hardLimitExceeded`，沙盒操作受限抛 `securitySandboxDenied`
     public init(
         sessionId: UUID,
         messageId: UUID,
@@ -78,7 +78,7 @@ public actor ChunkWriter {
         tempDirectory: URL,
         destinationDirectory: URL
     ) throws {
-        // 单文件 > 2GB 硬限制阻断
+        // 单文件 > 10GB 硬限制阻断
         if expectedFileSize > Self.hardLimitBytes {
             throw EasySendError.hardLimitExceeded(size: expectedFileSize)
         }

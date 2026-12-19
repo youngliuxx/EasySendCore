@@ -24,7 +24,7 @@ public final class CommunityProProvider: ProCapabilityProviding, @unchecked Send
         }
     }
 
-    /// 动态单文件传输上限：解锁态为 2GB，未解锁态为 500MB
+    /// 动态单文件传输上限：解锁态为 10GB，未解锁态为 500MB
     public var maxFileSizeBytes: Int64 {
         isProUnlocked ? CommercialConstants.proMaxFileSizeBytes : CommercialConstants.freeMaxFileSizeBytes
     }
