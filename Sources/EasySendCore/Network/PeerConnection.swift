@@ -1,0 +1,246 @@
+import Foundation
+import Network
+import os
+
+/// 单个对端设备的 TCP 网络连接封装
+public final class PeerConnection: @unchecked Sendable {
+    private let logger = Logger(subsystem: "EasySend", category: "PeerConnection")
+    public let connection: NWConnection
+    private let queue = DispatchQueue(label: "com.easysend.peerconnection.queue")
+    private var receiveBuffer = Data()
+
+    private let lock = NSLock()
+    private var isDisconnected = false
+    private var _isViable = true
+    private var hasBeenReady = false
+    private var readyContinuations: [UUID: @Sendable (Result<Void, Error>) -> Void] = [:]
+
+    public var onMessageReceived: ((EasyMessage) -> Void)?
+    public var onFrameReceived: (@Sendable (EasyFrame) -> Void)?
+    public var onDisconnected: (() -> Void)?
+    public var onViabilityChanged: (@Sendable (Bool) -> Void)?
+
+    /// 当前网络路径是否可用
+    public var isViable: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isViable
+    }
+
+    /// 连接是否处于活跃或正在连接的状态
+    public var isValid: Bool {
+        guard isViable else { return false }
+        switch connection.state {
+        case .setup, .preparing, .ready:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 连接是否已完全就绪
+    public var isReady: Bool {
+        if case .ready = connection.state {
+            return true
+        }
+        return false
+    }
+
+    public init(connection: NWConnection) {
+        self.connection = connection
+    }
+
+    /// 启动连接并开始接收数据流
+    public func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.lock.lock()
+                self.hasBeenReady = true
+                self.lock.unlock()
+                self.logger.info("TCP 连接成功建立，开始监听数据流")
+                self.resumeReadyContinuations(success: true)
+                self.startReceiving()
+            case .failed(let error):
+                self.logger.error("TCP 连接异常断开: \(error.localizedDescription)")
+                self.resumeReadyContinuations(success: false, error: error)
+                self.handleDisconnection()
+            case .cancelled:
+                self.logger.info("TCP 连接正常关闭")
+                self.resumeReadyContinuations(
+                    success: false,
+                    error: NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "网络连接已关闭"])
+                )
+                self.handleDisconnection()
+            default:
+                break
+            }
+        }
+        connection.viabilityUpdateHandler = { [weak self] viable in
+            guard let self else { return }
+            self.lock.lock()
+            self._isViable = viable
+            let shouldDisconnect = !viable && self.hasBeenReady
+            self.lock.unlock()
+
+            self.onViabilityChanged?(viable)
+            if shouldDisconnect {
+                self.logger.warning("TCP 连接路径变为不可用，清理失效链路以触发重建")
+                self.handleDisconnection()
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    /// 异步等待连接进入 .ready 状态（带超时保护，避免网络不可达时无限挂起）
+    public func waitUntilReady(timeout: TimeInterval = 5.0) async throws {
+        if isReady { return }
+
+        switch connection.state {
+        case .failed(let error):
+            throw error
+        case .cancelled:
+            throw NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "网络连接已被取消"])
+        default:
+            break
+        }
+
+        let continuationId = UUID()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let alreadyCompleted = self.registerContinuation(id: continuationId, continuation: continuation)
+            if !alreadyCompleted {
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    self?.triggerTimeout(for: continuationId)
+                }
+            }
+        }
+    }
+
+    private func registerContinuation(
+        id: UUID,
+        continuation: CheckedContinuation<Void, Error>
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if isReady {
+            continuation.resume()
+            return true
+        }
+
+        switch connection.state {
+        case .failed(let error):
+            continuation.resume(throwing: error)
+            return true
+        case .cancelled:
+            continuation.resume(throwing: NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "网络连接已被取消"]))
+            return true
+        default:
+            readyContinuations[id] = { result in
+                switch result {
+                case .success:
+                    continuation.resume()
+                case .failure(let err):
+                    continuation.resume(throwing: err)
+                }
+            }
+            return false
+        }
+    }
+
+    private func triggerTimeout(for id: UUID) {
+        lock.lock()
+        let handler = readyContinuations.removeValue(forKey: id)
+        lock.unlock()
+
+        handler?(.failure(NSError(domain: "EasySend", code: 408, userInfo: [NSLocalizedDescriptionKey: "网络连接超时，请确认目标设备处于前台且开启了蓝牙与 Wi-Fi"])))
+    }
+
+    private func resumeReadyContinuations(success: Bool, error: Error? = nil) {
+        lock.lock()
+        let handlers = Array(readyContinuations.values)
+        readyContinuations.removeAll()
+        lock.unlock()
+
+        for handler in handlers {
+            if success {
+                handler(.success(()))
+            } else {
+                handler(.failure(error ?? NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接未就绪"])))
+            }
+        }
+    }
+
+    /// 发送强类型消息
+    public func send(message: EasyMessage) async throws {
+        let frame = try message.toFrame()
+        try await send(frame: frame)
+    }
+
+    /// 发送底层二进制协议帧数据
+    public func send(frame: EasyFrame) async throws {
+        let encodedData = frame.encode()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: encodedData, completion: .contentProcessed { [weak self] error in
+                if let error {
+                    self?.logger.error("数据发送失败: \(error.localizedDescription)")
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            })
+        }
+    }
+
+    /// 持续流式接收数据与安全拆包循环 (防粘包与半包)
+    private func startReceiving() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
+            guard let self else { return }
+
+            if let content, !content.isEmpty {
+                self.receiveBuffer.append(content)
+                // 持续拆解缓冲区中可能积攒的多个完整帧（粘包处理）
+                while let frame = try? EasyFrame.decode(from: &self.receiveBuffer) {
+                    if let message = EasyMessage.from(frame: frame) {
+                        self.onMessageReceived?(message)
+                    } else {
+                        self.onFrameReceived?(frame)
+                    }
+                }
+            }
+
+            if isComplete {
+                self.handleDisconnection()
+            } else if let error {
+                self.logger.error("接收数据出错: \(error.localizedDescription)")
+                self.handleDisconnection()
+            } else {
+                // 递归继续监听下一次网络读就绪
+                self.startReceiving()
+            }
+        }
+    }
+
+    private func handleDisconnection() {
+        lock.lock()
+        guard !isDisconnected else {
+            lock.unlock()
+            return
+        }
+        isDisconnected = true
+        lock.unlock()
+
+        connection.cancel()
+        onDisconnected?()
+    }
+
+    public func close() {
+        handleDisconnection()
+    }
+
+    deinit {
+        close()
+    }
+}

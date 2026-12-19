@@ -60,3 +60,13 @@ fastlane/report.xml
 fastlane/Preview.html
 fastlane/screenshots/**/*.png
 fastlane/test_output
+
+# Local SwiftPM, Xcode & OS artifacts
+.swiftpm/
+.DS_Store
+DerivedData/
+*.xcodeproj
+
+# Local agent tooling
+.claude/
+.gemini/
