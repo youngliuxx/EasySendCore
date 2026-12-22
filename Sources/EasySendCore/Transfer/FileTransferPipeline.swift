@@ -229,7 +229,22 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
     // MARK: - 内部会话与并发状态管理
 
     private var activeWriters: [UUID: ChunkWriter] = [:]
+    private var receiveMetrics: [UUID: ReceiveSessionMetrics] = [:]
     private var cancelledSessions: Set<UUID> = []
+
+    private struct ReceiveSessionMetrics {
+        let startedAt: CFAbsoluteTime
+        let fileName: String
+        let expectedSize: Int64
+        var lastSampleAt: CFAbsoluteTime
+        var intervalBytes: Int64 = 0
+        var intervalWriteMsSum: Double = 0.0
+        var intervalWriteMsMax: Double = 0.0
+        var intervalChunks: Int = 0
+        var totalWriteMsSum: Double = 0.0
+        var totalWriteMsMax: Double = 0.0
+        var totalChunks: Int = 0
+    }
 
     // 严格串行排队锁 (多文件发送必须强制进入串行排队，杜绝网络与磁盘争抢)
     private var isSending: Bool = false
@@ -354,13 +369,22 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
         frameSender: @escaping FrameSender
     ) async throws -> UUID {
         // 串行排队获取锁
+        let queueWaitStart = CFAbsoluteTimeGetCurrent()
         await acquireSendLock()
+        let queueWaitMs = (CFAbsoluteTimeGetCurrent() - queueWaitStart) * 1000.0
         defer {
             releaseSendLock()
         }
 
+        let sidShort = DiagnosticLogger.shortId(sessionId.uuidString)
+
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             let error = EasySendError.securitySandboxDenied
+            DiagnosticLogger.shared.error(
+                category: .transfer,
+                event: "transfer.send_missing_file",
+                fields: [("sid", sidShort), ("file", fileURL.lastPathComponent)]
+            )
             broadcast(.failed(sessionId: sessionId, error: "待发送文件不存在: \(fileURL.path)"))
             throw error
         }
@@ -375,19 +399,46 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
         // 单文件超过 10GB 硬限制拦截 (NFR 5.3)
         if fileSize > Self.hardLimitBytes {
             let error = EasySendError.hardLimitExceeded(size: fileSize)
+            DiagnosticLogger.shared.warning(
+                category: .transfer,
+                event: "transfer.send_hard_limit",
+                fields: [("sid", sidShort), ("sizeBytes", "\(fileSize)")]
+            )
             broadcast(.failed(sessionId: sessionId, error: error.localizedDescription))
             throw error
         }
 
         // 使用 ChunkReader 进行流式按块读取与 SHA-256 计算 (防 OOM)
         let reader = try ChunkReader(fileURL: fileURL, chunkSize: Self.chunkSize)
+        let hashStart = CFAbsoluteTimeGetCurrent()
         let sha256 = try reader.computeSHA256()
+        let preHashMs = (CFAbsoluteTimeGetCurrent() - hashStart) * 1000.0
 
         let fileName = reader.fileName
         let isImage = reader.isImage
         let totalChunks = reader.totalChunks
+        let pipelineStart = CFAbsoluteTimeGetCurrent()
+
+        DiagnosticLogger.shared.info(
+            category: .transfer,
+            event: "transfer.send_prehash",
+            fields: [
+                ("sid", sidShort),
+                ("file", fileName),
+                ("sizeBytes", "\(fileSize)"),
+                ("chunks", "\(totalChunks)"),
+                ("queueWaitMs", String(format: "%.1f", queueWaitMs)),
+                ("preHashMs", String(format: "%.1f", preHashMs))
+            ]
+        )
 
         var didBroadcastFailed = false
+        var streamStart = CFAbsoluteTimeGetCurrent()
+        var totalSendMsSum = 0.0
+        var totalSendMsMax = 0.0
+        var totalChunksSent = 0
+        var transferredBytes: Int64 = 0
+
         do {
             logger.info("准备发送文件 session=\(sessionId) name=\(fileName) size=\(fileSize) chunks=\(totalChunks)")
             broadcast(.started(sessionId: sessionId, totalBytes: fileSize))
@@ -407,8 +458,13 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             let startData = try JSONEncoder().encode(startPayload)
             try await frameSender(EasyFrame(type: .fileTransferPreflight, payload: startData))
 
-            var transferredBytes: Int64 = 0
+            streamStart = CFAbsoluteTimeGetCurrent()
             let startTime = Date()
+            var lastSampleTime = streamStart
+            var intervalBytes: Int64 = 0
+            var intervalSendMsSum = 0.0
+            var intervalSendMsMax = 0.0
+            var intervalChunks = 0
 
             // 2. 流式发送 256KB 切片
             for try await chunk in reader.chunks() {
@@ -419,6 +475,18 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
                         try? await frameSender(EasyFrame(type: .fileCancel, payload: cancelData))
                     }
                     didBroadcastFailed = true
+                    DiagnosticLogger.shared.warning(
+                        category: .transfer,
+                        event: "transfer.send_summary",
+                        fields: [
+                            ("sid", sidShort),
+                            ("status", "cancelled"),
+                            ("file", fileName),
+                            ("sentBytes", "\(transferredBytes)"),
+                            ("sizeBytes", "\(fileSize)"),
+                            ("preHashMs", String(format: "%.1f", preHashMs))
+                        ]
+                    )
                     broadcast(.failed(sessionId: sessionId, error: "传输已取消"))
                     throw EasySendError.transferAbortedCleaned
                 }
@@ -427,12 +495,51 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
                 var framePayload = header.encode()
                 framePayload.append(chunk.data)
 
+                let chunkSendStart = CFAbsoluteTimeGetCurrent()
                 try await frameSender(EasyFrame(type: .fileChunk, payload: framePayload))
+                let chunkSendMs = (CFAbsoluteTimeGetCurrent() - chunkSendStart) * 1000.0
 
-                transferredBytes += Int64(chunk.data.count)
+                let chunkLen = Int64(chunk.data.count)
+                transferredBytes += chunkLen
+                intervalBytes += chunkLen
+                intervalSendMsSum += chunkSendMs
+                intervalChunks += 1
+                totalSendMsSum += chunkSendMs
+                totalChunksSent += 1
+                if chunkSendMs > intervalSendMsMax { intervalSendMsMax = chunkSendMs }
+                if chunkSendMs > totalSendMsMax { totalSendMsMax = chunkSendMs }
 
+                let now = CFAbsoluteTimeGetCurrent()
                 let elapsed = Date().timeIntervalSince(startTime)
                 let speed = elapsed > 0.0001 ? Double(transferredBytes) / elapsed : 0.0
+                if now - lastSampleTime >= 2.0 {
+                    let intervalSec = max(0.001, now - lastSampleTime)
+                    let instantMBps = (Double(intervalBytes) / intervalSec) / (1024.0 * 1024.0)
+                    let avgMBps = speed / (1024.0 * 1024.0)
+                    let pct = fileSize > 0 ? (Double(transferredBytes) / Double(fileSize)) * 100.0 : 0.0
+                    DiagnosticLogger.shared.info(
+                        category: .transfer,
+                        event: "transfer.send_sample",
+                        fields: [
+                            ("sid", sidShort),
+                            ("sentMB", String(format: "%.1f", Double(transferredBytes) / (1024.0 * 1024.0))),
+                            ("totalMB", String(format: "%.1f", Double(fileSize) / (1024.0 * 1024.0))),
+                            ("pct", String(format: "%.1f%%", pct)),
+                            ("instantMBps", String(format: "%.2f", instantMBps)),
+                            ("avgMBps", String(format: "%.2f", avgMBps)),
+                            ("sendMsAvg", String(format: "%.2f", intervalSendMsSum / Double(max(1, intervalChunks)))),
+                            ("sendMsMax", String(format: "%.2f", intervalSendMsMax)),
+                            ("chunkIdx", "\(chunk.index)"),
+                            ("totalChunks", "\(totalChunks)")
+                        ]
+                    )
+                    lastSampleTime = now
+                    intervalBytes = 0
+                    intervalSendMsSum = 0.0
+                    intervalSendMsMax = 0.0
+                    intervalChunks = 0
+                }
+
                 broadcast(.progress(sessionId: sessionId, transferredBytes: transferredBytes, bytesPerSecond: speed))
             }
 
@@ -467,12 +574,48 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             let completeData = try JSONEncoder().encode(completePayload)
             try await frameSender(EasyFrame(type: .fileTransferComplete, payload: completeData))
 
+            let streamMs = max(0.1, (CFAbsoluteTimeGetCurrent() - streamStart) * 1000.0)
+            let totalMs = max(0.1, (CFAbsoluteTimeGetCurrent() - pipelineStart) * 1000.0)
+            let avgMBps = (Double(fileSize) / (streamMs / 1000.0)) / (1024.0 * 1024.0)
+            DiagnosticLogger.shared.info(
+                category: .transfer,
+                event: "transfer.send_summary",
+                fields: [
+                    ("sid", sidShort),
+                    ("status", "success"),
+                    ("file", fileName),
+                    ("sizeBytes", "\(fileSize)"),
+                    ("totalMs", String(format: "%.1f", totalMs)),
+                    ("queueWaitMs", String(format: "%.1f", queueWaitMs)),
+                    ("preHashMs", String(format: "%.1f", preHashMs)),
+                    ("streamMs", String(format: "%.1f", streamMs)),
+                    ("avgMBps", String(format: "%.2f", avgMBps)),
+                    ("sendMsAvg", String(format: "%.2f", totalSendMsSum / Double(max(1, totalChunksSent)))),
+                    ("sendMsMax", String(format: "%.2f", totalSendMsMax))
+                ]
+            )
+
             logger.info("发送端完成推流 session=\(sessionId)")
             broadcast(.completed(sessionId: sessionId, relativePath: fileName))
             return sessionId
         } catch {
             if !didBroadcastFailed {
                 didBroadcastFailed = true
+                let streamMs = max(0.1, (CFAbsoluteTimeGetCurrent() - streamStart) * 1000.0)
+                DiagnosticLogger.shared.error(
+                    category: .transfer,
+                    event: "transfer.send_summary",
+                    fields: [
+                        ("sid", sidShort),
+                        ("status", "failed"),
+                        ("file", fileName),
+                        ("sentBytes", "\(transferredBytes)"),
+                        ("sizeBytes", "\(fileSize)"),
+                        ("streamMs", String(format: "%.1f", streamMs)),
+                        ("preHashMs", String(format: "%.1f", preHashMs)),
+                        ("err", error.localizedDescription)
+                    ]
+                )
                 logger.error("发送端推流异常失败 session=\(sessionId): \(error.localizedDescription)")
                 broadcast(.failed(sessionId: sessionId, error: error.localizedDescription))
             }
@@ -524,6 +667,13 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             destinationDirectory: targetDir
         )
         activeWriters[payload.sessionId] = writer
+        let now = CFAbsoluteTimeGetCurrent()
+        receiveMetrics[payload.sessionId] = ReceiveSessionMetrics(
+            startedAt: now,
+            fileName: payload.fileName,
+            expectedSize: payload.fileSize,
+            lastSampleAt: now
+        )
 
         logger.info("接收端传输会话建立 session=\(payload.sessionId) size=\(payload.fileSize)")
         broadcast(.started(sessionId: payload.sessionId, totalBytes: payload.fileSize))
@@ -544,14 +694,55 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             throw EasySendError.networkInterrupted("未知传输会话: \(header.sessionId)")
         }
 
+        let writeStart = CFAbsoluteTimeGetCurrent()
         do {
             try await writer.writeChunk(index: header.chunkIndex, data: chunkData)
         } catch {
             await cancelTransfer(sessionId: header.sessionId, reason: "分块写入失败: \(error.localizedDescription)")
             throw error
         }
+        let writeMs = (CFAbsoluteTimeGetCurrent() - writeStart) * 1000.0
 
         let transferred = await writer.writtenBytes
+        let now = CFAbsoluteTimeGetCurrent()
+        if var metrics = receiveMetrics[header.sessionId] {
+            metrics.intervalBytes += Int64(chunkData.count)
+            metrics.intervalWriteMsSum += writeMs
+            metrics.intervalChunks += 1
+            metrics.totalWriteMsSum += writeMs
+            metrics.totalChunks += 1
+            if writeMs > metrics.intervalWriteMsMax { metrics.intervalWriteMsMax = writeMs }
+            if writeMs > metrics.totalWriteMsMax { metrics.totalWriteMsMax = writeMs }
+
+            if now - metrics.lastSampleAt >= 2.0 {
+                let intervalSec = max(0.001, now - metrics.lastSampleAt)
+                let totalSec = max(0.001, now - metrics.startedAt)
+                let instantMBps = (Double(metrics.intervalBytes) / intervalSec) / (1024.0 * 1024.0)
+                let avgMBps = (Double(transferred) / totalSec) / (1024.0 * 1024.0)
+                let pct = metrics.expectedSize > 0 ? (Double(transferred) / Double(metrics.expectedSize)) * 100.0 : 0.0
+                DiagnosticLogger.shared.info(
+                    category: .transfer,
+                    event: "transfer.recv_sample",
+                    fields: [
+                        ("sid", DiagnosticLogger.shortId(header.sessionId.uuidString)),
+                        ("recvMB", String(format: "%.1f", Double(transferred) / (1024.0 * 1024.0))),
+                        ("totalMB", String(format: "%.1f", Double(metrics.expectedSize) / (1024.0 * 1024.0))),
+                        ("pct", String(format: "%.1f%%", pct)),
+                        ("instantMBps", String(format: "%.2f", instantMBps)),
+                        ("avgMBps", String(format: "%.2f", avgMBps)),
+                        ("writeMsAvg", String(format: "%.2f", metrics.intervalWriteMsSum / Double(max(1, metrics.intervalChunks)))),
+                        ("writeMsMax", String(format: "%.2f", metrics.intervalWriteMsMax))
+                    ]
+                )
+                metrics.lastSampleAt = now
+                metrics.intervalBytes = 0
+                metrics.intervalWriteMsSum = 0.0
+                metrics.intervalWriteMsMax = 0.0
+                metrics.intervalChunks = 0
+            }
+            receiveMetrics[header.sessionId] = metrics
+        }
+
         broadcast(.progress(sessionId: header.sessionId, transferredBytes: transferred, bytesPerSecond: 0.0))
     }
 
@@ -562,12 +753,42 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             throw EasySendError.networkInterrupted("未知传输会话: \(payload.sessionId)")
         }
 
+        let finishStart = CFAbsoluteTimeGetCurrent()
         let destinationURL: URL
         do {
             destinationURL = try await writer.finish(expectedSHA256: payload.sha256)
         } catch {
+            receiveMetrics.removeValue(forKey: payload.sessionId)
+            DiagnosticLogger.shared.error(
+                category: .transfer,
+                event: "transfer.recv_finish_fail",
+                fields: [
+                    ("sid", DiagnosticLogger.shortId(payload.sessionId.uuidString)),
+                    ("err", error.localizedDescription)
+                ]
+            )
             broadcast(.failed(sessionId: payload.sessionId, error: "文件落盘失败: \(error.localizedDescription)"))
             throw error
+        }
+        let finishMs = (CFAbsoluteTimeGetCurrent() - finishStart) * 1000.0
+        if let metrics = receiveMetrics.removeValue(forKey: payload.sessionId) {
+            let totalMs = max(0.1, (CFAbsoluteTimeGetCurrent() - metrics.startedAt) * 1000.0)
+            let avgMBps = (Double(metrics.expectedSize) / (totalMs / 1000.0)) / (1024.0 * 1024.0)
+            DiagnosticLogger.shared.info(
+                category: .transfer,
+                event: "transfer.recv_summary",
+                fields: [
+                    ("sid", DiagnosticLogger.shortId(payload.sessionId.uuidString)),
+                    ("status", "success"),
+                    ("file", metrics.fileName),
+                    ("sizeBytes", "\(metrics.expectedSize)"),
+                    ("totalMs", String(format: "%.1f", totalMs)),
+                    ("finishMs", String(format: "%.1f", finishMs)),
+                    ("avgMBps", String(format: "%.2f", avgMBps)),
+                    ("writeMsAvg", String(format: "%.2f", metrics.totalWriteMsSum / Double(max(1, metrics.totalChunks)))),
+                    ("writeMsMax", String(format: "%.2f", metrics.totalWriteMsMax))
+                ]
+            )
         }
 
         let safeDeviceId = writer.senderDeviceId
@@ -618,6 +839,7 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
 
     private func cancelTransfer(sessionId: UUID, reason: String) async {
         cancelledSessions.insert(sessionId)
+        receiveMetrics.removeValue(forKey: sessionId)
 
         // 1. 若为接收中会话，通知 ChunkWriter 安全关闭句柄并物理删除 .tmp
         if let writer = activeWriters.removeValue(forKey: sessionId) {
@@ -630,6 +852,14 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             try? FileManager.default.removeItem(at: tempFileURL)
         }
 
+        DiagnosticLogger.shared.warning(
+            category: .transfer,
+            event: "transfer.cancelled",
+            fields: [
+                ("sid", DiagnosticLogger.shortId(sessionId.uuidString)),
+                ("reason", reason)
+            ]
+        )
         logger.info("会话已取消并清理垃圾碎片 session=\(sessionId) reason=\(reason)")
         broadcast(.failed(sessionId: sessionId, error: reason))
     }

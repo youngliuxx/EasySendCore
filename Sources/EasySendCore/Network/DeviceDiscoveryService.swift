@@ -151,6 +151,43 @@ public final class DeviceDiscoveryService: ObservableObject {
     private var liveBoardSaveTask: Task<Void, Never>?
     private var liveBoardBroadcastTail: Task<Void, Never>?
 
+    /// 供诊断日志导出头部与设置诊断页展示的当前网络与活跃连接摘要
+    public func diagnosticNetworkSummary() -> [String: String] {
+        var info: [String: String] = [:]
+        info["deviceShortId"] = DiagnosticLogger.shortId(currentDeviceId)
+        info["deviceType"] = currentDeviceType.rawValue
+        info["serviceRunning"] = "\(isRunning)"
+        info["networkRestricted"] = "\(isNetworkRestricted)"
+        info["nearbyCount"] = "\(nearbyDevices.count)"
+        info["authorizedCount"] = "\(AuthorizedDeviceManager.shared.authorizedDevices.count)"
+
+        if let fp = lastPathFingerprint {
+            info["lastPathStatus"] = fp.status.rawValue
+            let ifaces = fp.interfaces.map { "\($0.name)(\($0.kind))" }.sorted().joined(separator: ",")
+            info["lastPathInterfaces"] = ifaces.isEmpty ? "none" : ifaces
+        } else {
+            info["lastPathStatus"] = "none"
+            info["lastPathInterfaces"] = "none"
+        }
+
+        // 去重同一个 PeerConnection（因完整 UUID 和 8 位 shortId 会指向同一实例）
+        var seen = Set<ObjectIdentifier>()
+        var connDescriptions: [String] = []
+        for (key, conn) in activeConnections.sorted(by: { $0.key < $1.key }) {
+            let oid = ObjectIdentifier(conn)
+            if seen.contains(oid) { continue }
+            seen.insert(oid)
+            let snap = conn.currentLinkSnapshot
+            let peerShort = DiagnosticLogger.shortId(key)
+            let ageSec = Int(Date().timeIntervalSince(conn.createdAt))
+            connDescriptions.append(
+                "\(peerShort)->\(snap.medium.rawValue)(\(snap.primaryInterfaceName)) remote=\(snap.remoteEndpoint) age=\(ageSec)s betterPath=\(conn.didSeeBetterPath)"
+            )
+        }
+        info["activeConnections"] = connDescriptions.isEmpty ? "none" : connDescriptions.joined(separator: " | ")
+        return info
+    }
+
     #if os(iOS)
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var backgroundMonitorTask: Task<Void, Never>?
@@ -198,6 +235,7 @@ public final class DeviceDiscoveryService: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                DiagnosticLogger.shared.info(category: .lifecycle, event: "life.mac_wake")
                 self?.restart()
             }
         }
@@ -211,6 +249,14 @@ public final class DeviceDiscoveryService: ObservableObject {
         isNetworkRestricted = false
         statusMessage = "正在启动发现服务..."
         logger.info("启动 EasySend 局域网自发现服务: \(self.currentDeviceName) [\(self.currentDeviceId)]")
+        DiagnosticLogger.shared.info(
+            category: .lifecycle,
+            event: "discovery.start",
+            fields: [
+                ("self", DiagnosticLogger.shortId(currentDeviceId)),
+                ("type", currentDeviceType.rawValue)
+            ]
+        )
 
         startAdvertiser()
         startBrowser()
@@ -351,12 +397,36 @@ public final class DeviceDiscoveryService: ObservableObject {
         guard isRunning else { return }
         guard let previous = lastPathFingerprint else {
             lastPathFingerprint = fingerprint
+            let initialIfaces = fingerprint.interfaces.map { "\($0.name)(\($0.kind))" }.sorted().joined(separator: ",")
+            DiagnosticLogger.shared.info(
+                category: .network,
+                event: "net.path_initial",
+                fields: [
+                    ("status", fingerprint.status.rawValue),
+                    ("ifaces", initialIfaces.isEmpty ? "none" : initialIfaces)
+                ]
+            )
             return
         }
         guard previous != fingerprint else { return }
 
+        let added = fingerprint.interfaces.subtracting(previous.interfaces).map { "\($0.name)(\($0.kind))" }.sorted()
+        let removed = previous.interfaces.subtracting(fingerprint.interfaces).map { "\($0.name)(\($0.kind))" }.sorted()
+        let allIfaces = fingerprint.interfaces.map { "\($0.name)(\($0.kind))" }.sorted()
+
         lastPathFingerprint = fingerprint
         logger.info("检测到网络路径变化 (\(previous.status.rawValue) -> \(fingerprint.status.rawValue))，计划温和恢复发现服务")
+        DiagnosticLogger.shared.info(
+            category: .network,
+            event: "net.path_update",
+            fields: [
+                ("prevStatus", previous.status.rawValue),
+                ("status", fingerprint.status.rawValue),
+                ("added", added.isEmpty ? "none" : added.joined(separator: ",")),
+                ("removed", removed.isEmpty ? "none" : removed.joined(separator: ",")),
+                ("ifaces", allIfaces.isEmpty ? "none" : allIfaces.joined(separator: ","))
+            ]
+        )
         scheduleNetworkRecovery(delay: 1.5, reason: "网络路径变更")
     }
 
@@ -386,6 +456,15 @@ public final class DeviceDiscoveryService: ObservableObject {
         for conn in staleConnections.values {
             conn.close()
         }
+        DiagnosticLogger.shared.info(
+            category: .network,
+            event: "net.recovery",
+            fields: [
+                ("reason", reason),
+                ("staleConnCount", "\(staleConnections.count)"),
+                ("activeConnCount", "\(activeConnections.count)")
+            ]
+        )
 
         startAdvertiser()
         startBrowser()
@@ -418,7 +497,15 @@ public final class DeviceDiscoveryService: ObservableObject {
     public func handleIncomingConnection(_ connection: NWConnection) {
         logger.info("收到来自对端设备的 TCP 接入连接: \(String(describing: connection.endpoint))")
         let connId = UUID()
-        let peerConn = PeerConnection(connection: connection)
+        let peerConn = PeerConnection(connection: connection, direction: "inbound")
+        DiagnosticLogger.shared.info(
+            category: .connection,
+            event: "conn.incoming",
+            fields: [
+                ("conn", peerConn.connectionId),
+                ("endpoint", NetworkDiagnostics.describeEndpoint(connection.endpoint))
+            ]
+        )
         pendingConnections[connId] = peerConn
         setupPeerConnectionHandlers(peerConn, connectionId: connId)
         peerConn.start()
@@ -427,6 +514,11 @@ public final class DeviceDiscoveryService: ObservableObject {
     /// 处理局域网受限或权限被拒异常降级
     public func handleNetworkFailure(_ error: Error) {
         logger.error("局域网服务异常中断或本地网络权限受限: \(error.localizedDescription)")
+        DiagnosticLogger.shared.error(
+            category: .network,
+            event: "net.restricted",
+            fields: [("err", error.localizedDescription)]
+        )
         isNetworkRestricted = true
         statusMessage = "本地网络受限或权限被拒，请在系统设置中开启权限"
         stop()
@@ -469,11 +561,17 @@ public final class DeviceDiscoveryService: ObservableObject {
         if !isNetworkRestricted {
             statusMessage = "服务已暂停"
         }
+        DiagnosticLogger.shared.info(
+            category: .lifecycle,
+            event: "discovery.stop",
+            fields: [("restricted", "\(isNetworkRestricted)")]
+        )
         logger.info("已注销局域网发现与广播")
     }
 
     /// 重启服务
     public func restart() {
+        DiagnosticLogger.shared.info(category: .lifecycle, event: "discovery.restart")
         stop()
         start()
     }
@@ -482,6 +580,7 @@ public final class DeviceDiscoveryService: ObservableObject {
 
     public func handleBackgroundExpiration() {
         logger.warning("系统后台时间即将耗尽，安全退出广播以防 Watchdog 强杀...")
+        DiagnosticLogger.shared.warning(category: .lifecycle, event: "life.bg_expiration")
         stop()
         #if os(iOS)
         endCurrentBackgroundTask()
@@ -490,6 +589,7 @@ public final class DeviceDiscoveryService: ObservableObject {
 
     public func handleAppEnteredBackground() {
         scheduleLiveBoardPersistence(immediate: true)
+        DiagnosticLogger.shared.info(category: .lifecycle, event: "life.enter_background")
         #if os(iOS)
         didEnterBackgroundSinceActive = true
         guard isRunning else { return }
@@ -519,6 +619,7 @@ public final class DeviceDiscoveryService: ObservableObject {
     }
 
     public func handleAppBecameActive() {
+        DiagnosticLogger.shared.info(category: .lifecycle, event: "life.become_active", fields: [("isRunning", "\(isRunning)")])
         #if os(iOS)
         endCurrentBackgroundTask()
         let wasInBackground = didEnterBackgroundSinceActive
@@ -555,6 +656,7 @@ public final class DeviceDiscoveryService: ObservableObject {
     /// 触发重新扫描 (供 UI 按钮调用)
     public func triggerRescan() {
         isScanning = true
+        DiagnosticLogger.shared.info(category: .discovery, event: "discovery.manual_rescan")
         browser?.stopBrowsing()
         browser?.startBrowsing(currentDeviceId: currentDeviceId)
 
@@ -576,6 +678,14 @@ public final class DeviceDiscoveryService: ObservableObject {
 
     /// 发起方：主动发起对端配对，弹出 6 位授权码输入框并向对方发送 pairingRequest
     public func initiatePairing(with target: PeerDevice) async {
+        DiagnosticLogger.shared.info(
+            category: .pairing,
+            event: "pairing.initiate",
+            fields: [
+                ("peer", DiagnosticLogger.shortId(target.id)),
+                ("type", target.deviceType.rawValue)
+            ]
+        )
         pairingTarget = PairingTargetState(device: target, isVerifying: false, errorMessage: nil)
         do {
             let conn = try await obtainConnection(for: target.id)
@@ -589,6 +699,11 @@ public final class DeviceDiscoveryService: ObservableObject {
             logger.info("已成功向「\(target.name)」发送配对请求")
         } catch {
             logger.error("向「\(target.name)」发起配对失败: \(error.localizedDescription)")
+            DiagnosticLogger.shared.error(
+                category: .pairing,
+                event: "pairing.initiate_fail",
+                fields: [("peer", DiagnosticLogger.shortId(target.id)), ("err", error.localizedDescription)]
+            )
             pairingTarget?.errorMessage = "连接对端失败: \(error.localizedDescription)"
         }
     }
@@ -596,6 +711,11 @@ public final class DeviceDiscoveryService: ObservableObject {
     /// 发起方：用户在输入框中填入对方屏幕展示的 6 位数字并提交校验
     public func submitPairingCode(_ code: String) async {
         guard let target = pairingTarget?.device else { return }
+        DiagnosticLogger.shared.info(
+            category: .pairing,
+            event: "pairing.verify_submit",
+            fields: [("peer", DiagnosticLogger.shortId(target.id)), ("codeLen", "\(code.count)")]
+        )
         pairingTarget?.isVerifying = true
         pairingTarget?.errorMessage = nil
 
@@ -611,6 +731,11 @@ public final class DeviceDiscoveryService: ObservableObject {
             logger.info("已提交 6 位授权码至「\(target.name)」等待核验")
         } catch {
             logger.error("向「\(target.name)」提交授权码失败: \(error.localizedDescription)")
+            DiagnosticLogger.shared.error(
+                category: .pairing,
+                event: "pairing.verify_submit_fail",
+                fields: [("peer", DiagnosticLogger.shortId(target.id)), ("err", error.localizedDescription)]
+            )
             pairingTarget?.isVerifying = false
             pairingTarget?.errorMessage = "网络提交失败: \(error.localizedDescription)"
         }
@@ -618,12 +743,24 @@ public final class DeviceDiscoveryService: ObservableObject {
 
     /// 发起方：主动取消配对弹窗
     public func cancelPairing() {
+        if let target = pairingTarget?.device {
+            DiagnosticLogger.shared.info(
+                category: .pairing,
+                event: "pairing.cancelled",
+                fields: [("peer", DiagnosticLogger.shortId(target.id))]
+            )
+        }
         pairingTarget = nil
     }
 
     /// 接收方：拒绝对端发起的配对请求并关闭弹窗
     public func rejectIncomingPairing() {
         guard let session = incomingPairingSession else { return }
+        DiagnosticLogger.shared.info(
+            category: .pairing,
+            event: "pairing.rejected_incoming",
+            fields: [("peer", DiagnosticLogger.shortId(session.senderDeviceId))]
+        )
         let conn = activeConnections[session.senderDeviceId] ?? activeConnections.first(where: {
             !session.senderDeviceId.isEmpty && ($0.key.hasPrefix(session.senderDeviceId) || session.senderDeviceId.hasPrefix($0.key))
         })?.value
@@ -678,7 +815,39 @@ public final class DeviceDiscoveryService: ObservableObject {
             senderDeviceId: currentDeviceId,
             timestamp: now
         )
-        try await peerConn.send(message: netMessage)
+        let sendStart = CFAbsoluteTimeGetCurrent()
+        do {
+            try await peerConn.send(message: netMessage)
+            let sendMs = (CFAbsoluteTimeGetCurrent() - sendStart) * 1000.0
+            let snap = peerConn.currentLinkSnapshot
+            DiagnosticLogger.shared.info(
+                category: .connection,
+                event: "msg.send_ok",
+                fields: [
+                    ("peer", DiagnosticLogger.shortId(targetDeviceId)),
+                    ("chars", "\(text.count)"),
+                    ("conn", peerConn.connectionId),
+                    ("medium", snap.medium.rawValue),
+                    ("iface", snap.primaryInterfaceName),
+                    ("sendMs", String(format: "%.1f", sendMs))
+                ]
+            )
+        } catch {
+            let snap = peerConn.currentLinkSnapshot
+            DiagnosticLogger.shared.error(
+                category: .connection,
+                event: "msg.send_fail",
+                fields: [
+                    ("peer", DiagnosticLogger.shortId(targetDeviceId)),
+                    ("chars", "\(text.count)"),
+                    ("conn", peerConn.connectionId),
+                    ("medium", snap.medium.rawValue),
+                    ("iface", snap.primaryInterfaceName),
+                    ("err", error.localizedDescription)
+                ]
+            )
+            throw error
+        }
         HapticFeedbackService.shared.triggerSuccessFeedback()
         logger.info("文本消息已成功发出至对端「\(targetDeviceId)」")
     }
@@ -735,15 +904,111 @@ public final class DeviceDiscoveryService: ObservableObject {
         try await ChatStorageService.shared.appendMessage(outgoingMsg)
         NotificationCenter.default.post(name: .chatMessagesUpdated, object: targetDeviceId)
 
+        let sidShort = DiagnosticLogger.shortId(sessionId.uuidString)
+        let peerShort = DiagnosticLogger.shortId(targetDeviceId)
+        let hadHealthyConn = (activeConnections[targetDeviceId] ?? activeConnections.first(where: {
+            !targetDeviceId.isEmpty && ($0.key.hasPrefix(targetDeviceId) || targetDeviceId.hasPrefix($0.key))
+        })?.value)?.isValid ?? false
+
         do {
+            let connectStart = CFAbsoluteTimeGetCurrent()
             let peerConn = try await obtainConnection(for: targetDeviceId)
-            _ = try await fileTransferPipeline.enqueueSend(
-                fileURL: standardizedURL,
-                messageId: messageId,
-                sessionId: sessionId,
-                to: targetDeviceId
-            ) { frame in
-                try await peerConn.send(frame: frame)
+            let connectMs = (CFAbsoluteTimeGetCurrent() - connectStart) * 1000.0
+            let snap = peerConn.currentLinkSnapshot
+            let connAgeSec = Date().timeIntervalSince(peerConn.createdAt)
+
+            var initFields: [(String, String)] = [
+                ("sid", sidShort),
+                ("peer", peerShort),
+                ("file", standardizedURL.lastPathComponent),
+                ("sizeBytes", "\(fileSize)"),
+                ("conn", peerConn.connectionId),
+                ("connReused", "\(hadHealthyConn)"),
+                ("connAgeSec", String(format: "%.1f", connAgeSec)),
+                ("connectMs", String(format: "%.1f", connectMs)),
+                ("betterPath", "\(peerConn.didSeeBetterPath)")
+            ]
+            initFields.append(contentsOf: snap.toLogFields())
+            DiagnosticLogger.shared.info(
+                category: .transfer,
+                event: "transfer.send_init",
+                fields: initFields
+            )
+
+            // 周期采样内核 TCP RTT / 重传率 / 乱序字节 / 无线制式（每 2 秒一次）
+            let initialPendingReport = peerConn.startDataTransferReport()
+            let samplingTask = Task.detached(priority: .utility) { [weak peerConn] in
+                var currentPending = initialPendingReport
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, let conn = peerConn else { break }
+                    if let metrics = await conn.collectTransferMetrics(from: currentPending) {
+                        var fields: [(String, String)] = [
+                            ("sid", sidShort),
+                            ("dir", "send"),
+                            ("conn", conn.connectionId),
+                            ("betterPath", "\(conn.didSeeBetterPath)")
+                        ]
+                        fields.append(contentsOf: metrics.toLogFields())
+                        DiagnosticLogger.shared.info(
+                            category: .transfer,
+                            event: "transfer.tcp_sample",
+                            fields: fields
+                        )
+                    }
+                    guard !Task.isCancelled else { break }
+                    currentPending = conn.startDataTransferReport()
+                }
+            }
+            defer {
+                samplingTask.cancel()
+            }
+
+            let finalReport = peerConn.startDataTransferReport()
+            do {
+                _ = try await fileTransferPipeline.enqueueSend(
+                    fileURL: standardizedURL,
+                    messageId: messageId,
+                    sessionId: sessionId,
+                    to: targetDeviceId
+                ) { frame in
+                    try await peerConn.send(frame: frame)
+                }
+            } catch {
+                samplingTask.cancel()
+                if let metrics = await peerConn.collectTransferMetrics(from: finalReport) {
+                    var fields: [(String, String)] = [
+                        ("sid", sidShort),
+                        ("dir", "send"),
+                        ("status", "failed"),
+                        ("conn", peerConn.connectionId),
+                        ("betterPath", "\(peerConn.didSeeBetterPath)")
+                    ]
+                    fields.append(contentsOf: metrics.toLogFields())
+                    DiagnosticLogger.shared.warning(
+                        category: .transfer,
+                        event: "transfer.tcp_final",
+                        fields: fields
+                    )
+                }
+                throw error
+            }
+
+            samplingTask.cancel()
+            if let metrics = await peerConn.collectTransferMetrics(from: finalReport) {
+                var fields: [(String, String)] = [
+                    ("sid", sidShort),
+                    ("dir", "send"),
+                    ("status", "success"),
+                    ("conn", peerConn.connectionId),
+                    ("betterPath", "\(peerConn.didSeeBetterPath)")
+                ]
+                fields.append(contentsOf: metrics.toLogFields())
+                DiagnosticLogger.shared.info(
+                    category: .transfer,
+                    event: "transfer.tcp_final",
+                    fields: fields
+                )
             }
 
             try? await ChatStorageService.shared.updateMessageStatus(
@@ -767,6 +1032,16 @@ public final class DeviceDiscoveryService: ObservableObject {
                 progress: 0.0
             )
             NotificationCenter.default.post(name: .chatMessagesUpdated, object: targetDeviceId)
+            DiagnosticLogger.shared.error(
+                category: .transfer,
+                event: "transfer.send_error",
+                fields: [
+                    ("sid", sidShort),
+                    ("peer", peerShort),
+                    ("file", standardizedURL.lastPathComponent),
+                    ("err", error.localizedDescription)
+                ]
+            )
             logger.error("文件发送失败: \(error.localizedDescription)")
             throw error
         }
@@ -958,11 +1233,27 @@ public final class DeviceDiscoveryService: ObservableObject {
             if !existing.isReady {
                 try await existing.waitUntilReady(timeout: 5.0)
             }
+            let snap = existing.currentLinkSnapshot
+            DiagnosticLogger.shared.debug(
+                category: .connection,
+                event: "conn.reuse",
+                fields: [
+                    ("peer", DiagnosticLogger.shortId(deviceId)),
+                    ("conn", existing.connectionId),
+                    ("ageSec", String(format: "%.1f", Date().timeIntervalSince(existing.createdAt))),
+                    ("medium", snap.medium.rawValue),
+                    ("iface", snap.primaryInterfaceName),
+                    ("remote", snap.remoteEndpoint),
+                    ("betterPath", "\(existing.didSeeBetterPath)")
+                ]
+            )
             return existing
         }
 
         // 1. 优先使用 Bonjour 解析出的原生 NWEndpoint (支持点对点 AWDL/局域网动态端口)
         let nwConn: NWConnection
+        let connSource: String
+        let targetDesc: String
         let fallbackIP: String? = nearbyDevices.first(where: { $0.id == deviceId || (!deviceId.isEmpty && ($0.id.hasPrefix(deviceId) || deviceId.hasPrefix($0.id))) })?.ipAddress
             ?? AuthorizedDeviceManager.shared.authorizedDevices.first(where: { $0.id == deviceId || (!deviceId.isEmpty && ($0.id.hasPrefix(deviceId) || deviceId.hasPrefix($0.id))) })?.lastKnownIP
         let fallbackPort: UInt16? = nearbyDevices.first(where: { $0.id == deviceId || (!deviceId.isEmpty && ($0.id.hasPrefix(deviceId) || deviceId.hasPrefix($0.id))) })?.port
@@ -970,25 +1261,72 @@ public final class DeviceDiscoveryService: ObservableObject {
         if let endpoint = endpoint(for: deviceId) {
             let params = BonjourAdvertiser.makeNetworkParameters()
             nwConn = NWConnection(to: endpoint, using: params)
+            connSource = "bonjour_endpoint"
+            targetDesc = NetworkDiagnostics.describeEndpoint(endpoint)
         } else if let ip = fallbackIP, let targetPort = fallbackPort, targetPort > 0 {
             // 2. 降级使用探知到的局域网 IP 与探测端口 (动态端口，非硬编码 52026)
             let host = NWEndpoint.Host(ip)
             let port = NWEndpoint.Port(rawValue: targetPort) ?? .init(integerLiteral: targetPort)
             let params = BonjourAdvertiser.makeNetworkParameters()
             nwConn = NWConnection(host: host, port: port, using: params)
+            connSource = "fallback_ip_port"
+            targetDesc = "\(ip):\(targetPort)"
         } else {
+            DiagnosticLogger.shared.warning(
+                category: .connection,
+                event: "conn.offline",
+                fields: [("peer", DiagnosticLogger.shortId(deviceId))]
+            )
             throw EasySendError.deviceOffline(deviceId)
         }
 
-        let peerConn = PeerConnection(connection: nwConn)
+        let peerConn = PeerConnection(connection: nwConn, direction: "outbound")
+        let connectStart = CFAbsoluteTimeGetCurrent()
+        DiagnosticLogger.shared.info(
+            category: .connection,
+            event: "conn.create",
+            fields: [
+                ("peer", DiagnosticLogger.shortId(deviceId)),
+                ("conn", peerConn.connectionId),
+                ("source", connSource),
+                ("target", targetDesc)
+            ]
+        )
         activeConnections[deviceId] = peerConn
         if deviceId.count > 8 {
             activeConnections[String(deviceId.prefix(8))] = peerConn
         }
         setupPeerConnectionHandlers(peerConn, deviceId: deviceId)
         peerConn.start()
-        try await peerConn.waitUntilReady(timeout: 5.0)
-        return peerConn
+        do {
+            try await peerConn.waitUntilReady(timeout: 5.0)
+            let connectMs = (CFAbsoluteTimeGetCurrent() - connectStart) * 1000.0
+            let snap = peerConn.currentLinkSnapshot
+            DiagnosticLogger.shared.info(
+                category: .connection,
+                event: "conn.create_ok",
+                fields: [
+                    ("peer", DiagnosticLogger.shortId(deviceId)),
+                    ("conn", peerConn.connectionId),
+                    ("connectMs", String(format: "%.1f", connectMs)),
+                    ("medium", snap.medium.rawValue),
+                    ("iface", snap.primaryInterfaceName)
+                ]
+            )
+            return peerConn
+        } catch {
+            DiagnosticLogger.shared.error(
+                category: .connection,
+                event: "conn.create_fail",
+                fields: [
+                    ("peer", DiagnosticLogger.shortId(deviceId)),
+                    ("conn", peerConn.connectionId),
+                    ("source", connSource),
+                    ("err", error.localizedDescription)
+                ]
+            )
+            throw error
+        }
     }
 
     @MainActor
@@ -1017,14 +1355,48 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
 
         // 构建独占串行帧消费通道，彻底防止大文件 256KB 分块与协同帧在并发 Task 中乱序竞争
-        var frameContinuationBox: AsyncStream<EasyFrame>.Continuation?
-        let frameStream = AsyncStream<EasyFrame> { continuation in
+        var frameContinuationBox: AsyncStream<(EasyFrame, CFAbsoluteTime)>.Continuation?
+        let frameStream = AsyncStream<(EasyFrame, CFAbsoluteTime)> { continuation in
             frameContinuationBox = continuation
         }
         guard let frameContinuation = frameContinuationBox else { return }
         let frameProcessingTask = Task { @MainActor [weak self, weak peerConn] in
-            for await frame in frameStream {
+            var queueSampleStart = CFAbsoluteTimeGetCurrent()
+            var queueDelaySumMs = 0.0
+            var queueDelayMaxMs = 0.0
+            var queueChunkCount = 0
+
+            for await (frame, enqueuedAt) in frameStream {
                 guard let self, let peerConn else { break }
+                if frame.type == .fileChunk {
+                    let delayMs = max(0.0, (CFAbsoluteTimeGetCurrent() - enqueuedAt) * 1000.0)
+                    queueDelaySumMs += delayMs
+                    if delayMs > queueDelayMaxMs {
+                        queueDelayMaxMs = delayMs
+                    }
+                    queueChunkCount += 1
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - queueSampleStart >= 2.0 {
+                        let snap = peerConn.currentLinkSnapshot
+                        DiagnosticLogger.shared.info(
+                            category: .transfer,
+                            event: "transfer.recv_queue_sample",
+                            fields: [
+                                ("conn", peerConn.connectionId),
+                                ("chunks", "\(queueChunkCount)"),
+                                ("queueMsAvg", String(format: "%.2f", queueDelaySumMs / Double(max(1, queueChunkCount)))),
+                                ("queueMsMax", String(format: "%.2f", queueDelayMaxMs)),
+                                ("recvBufMax", "\(peerConn.maxReceiveBufferBytes)"),
+                                ("medium", snap.medium.rawValue),
+                                ("iface", snap.primaryInterfaceName)
+                            ]
+                        )
+                        queueSampleStart = now
+                        queueDelaySumMs = 0.0
+                        queueDelayMaxMs = 0.0
+                        queueChunkCount = 0
+                    }
+                }
                 await self.handleReceivedFrame(frame, from: peerConn, boundBox: boundBox)
                 if let boundId = boundBox.deviceId {
                     self.registerActiveConnection(peerConn, for: boundId, connectionId: connectionId)
@@ -1033,7 +1405,7 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
 
         peerConn.onFrameReceived = { frame in
-            frameContinuation.yield(frame)
+            frameContinuation.yield((frame, CFAbsoluteTimeGetCurrent()))
         }
 
         peerConn.onDisconnected = { [weak self, weak peerConn] in
@@ -1064,6 +1436,14 @@ public final class DeviceDiscoveryService: ObservableObject {
                     }
                     if wasCurrentConn {
                         await self.fileTransferPipeline.cancelIncomingTransfers(from: id)
+                        DiagnosticLogger.shared.info(
+                            category: .connection,
+                            event: "conn.removed_active",
+                            fields: [
+                                ("peer", DiagnosticLogger.shortId(id)),
+                                ("conn", peerConn?.connectionId ?? "none")
+                            ]
+                        )
                         self.logger.info("设备「\(id)」连接断开，已移除连接池并清理未完成碎片")
                     }
                     self.reconcileOnlinePresenceWithCurrentState()
@@ -1149,8 +1529,28 @@ public final class DeviceDiscoveryService: ObservableObject {
             if let payload = try? JSONDecoder().decode(FileTransferDTO.FileStartPayload.self, from: frame.payload) {
                 guard AuthorizedDeviceManager.shared.isAuthorized(deviceId: payload.senderDeviceId) else {
                     logger.warning("已拦截未授权设备「\(payload.senderDeviceId)」的文件发送请求")
+                    DiagnosticLogger.shared.warning(
+                        category: .transfer,
+                        event: "transfer.recv_blocked_unauth",
+                        fields: [("peer", DiagnosticLogger.shortId(payload.senderDeviceId))]
+                    )
                     return
                 }
+                let snap = peerConn.currentLinkSnapshot
+                var recvInitFields: [(String, String)] = [
+                    ("sid", DiagnosticLogger.shortId(payload.sessionId.uuidString)),
+                    ("peer", DiagnosticLogger.shortId(payload.senderDeviceId)),
+                    ("file", payload.fileName),
+                    ("sizeBytes", "\(payload.fileSize)"),
+                    ("chunks", "\(payload.totalChunks)"),
+                    ("conn", peerConn.connectionId)
+                ]
+                recvInitFields.append(contentsOf: snap.toLogFields())
+                DiagnosticLogger.shared.info(
+                    category: .transfer,
+                    event: "transfer.recv_init",
+                    fields: recvInitFields
+                )
                 boundBox.deviceId = payload.senderDeviceId
                 activeConnections[payload.senderDeviceId] = peerConn
                 if payload.senderDeviceId.count > 8 {
@@ -1209,7 +1609,17 @@ public final class DeviceDiscoveryService: ObservableObject {
                 senderType: senderType,
                 authCode: randomCode
             )
-            logger.info("收到来自「\(senderName)」的配对请求，屏幕展示授权码: \(randomCode)")
+            // 严禁记录 6 位配对验证码明文
+            DiagnosticLogger.shared.info(
+                category: .pairing,
+                event: "pairing.incoming_request",
+                fields: [
+                    ("peer", DiagnosticLogger.shortId(senderDeviceId)),
+                    ("type", senderType.rawValue),
+                    ("conn", peerConn.connectionId)
+                ]
+            )
+            logger.info("收到来自「\(senderName)」的配对请求，已生成 6 位授权码")
 
         case .pairingVerify(let id, let senderDeviceId, _, let code):
             guard let session = incomingPairingSession,
@@ -1245,7 +1655,15 @@ public final class DeviceDiscoveryService: ObservableObject {
                         deviceType: currentDeviceType
                     )
                     try? await peerConn.send(message: failMsg)
-                    logger.warning("对端「\(session.senderName)」输入授权码错误: \(code)")
+                    DiagnosticLogger.shared.warning(
+                        category: .pairing,
+                        event: "pairing.verify_mismatch",
+                        fields: [
+                            ("peer", DiagnosticLogger.shortId(senderDeviceId)),
+                            ("remaining", "\(remaining)")
+                        ]
+                    )
+                    logger.warning("对端「\(session.senderName)」输入授权码错误")
                     return
                 }
 
@@ -1335,6 +1753,11 @@ public final class DeviceDiscoveryService: ObservableObject {
             // 剪贴板与入库防投毒拦截：未授权设备的消息一律阻断
             guard AuthorizedDeviceManager.shared.isAuthorized(deviceId: senderDeviceId) else {
                 logger.warning("已拦截未授权设备「\(senderName)」(\(senderDeviceId)) 的文本消息")
+                DiagnosticLogger.shared.warning(
+                    category: .connection,
+                    event: "msg.recv_blocked_unauth",
+                    fields: [("peer", DiagnosticLogger.shortId(senderDeviceId))]
+                )
                 return
             }
 
@@ -1352,10 +1775,24 @@ public final class DeviceDiscoveryService: ObservableObject {
             )
             try? await ChatStorageService.shared.appendMessage(incomingMsg)
             // 联动设置中心的「接收普通消息自动写入系统剪贴板」开关
-            _ = StorageHygieneManager.shared.handleIncomingMessage(incomingMsg)
+            let clipboardWritten = StorageHygieneManager.shared.handleIncomingMessage(incomingMsg)
             NotificationCenter.default.post(name: .chatMessagesUpdated, object: senderDeviceId)
             HapticFeedbackService.shared.triggerSuccessFeedback()
-            logger.info("收到来自「\(senderName)」的消息: \(text)")
+            let snap = peerConn.currentLinkSnapshot
+            // 隐私脱敏：绝不记录聊天正文内容，仅记录字符数
+            DiagnosticLogger.shared.info(
+                category: .connection,
+                event: "msg.recv_ok",
+                fields: [
+                    ("peer", DiagnosticLogger.shortId(senderDeviceId)),
+                    ("chars", "\(text.count)"),
+                    ("conn", peerConn.connectionId),
+                    ("medium", snap.medium.rawValue),
+                    ("iface", snap.primaryInterfaceName),
+                    ("clipboard", "\(clipboardWritten)")
+                ]
+            )
+            logger.info("收到来自「\(senderName)」的消息 (chars=\(text.count))")
 
         default:
             break

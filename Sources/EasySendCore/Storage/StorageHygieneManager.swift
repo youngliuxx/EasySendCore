@@ -121,6 +121,11 @@ public final class StorageHygieneManager: ObservableObject {
         set {
             objectWillChange.send()
             userDefaults.set(newValue, forKey: Self.clipboardDefaultsKey)
+            DiagnosticLogger.shared.info(
+                category: .storage,
+                event: "storage.clipboard_toggle",
+                fields: [("enabled", "\(newValue)")]
+            )
         }
     }
 
@@ -215,6 +220,11 @@ public final class StorageHygieneManager: ObservableObject {
 
         // 3. 重新统计体积，沙盒缓存体积归零
         recalculateCacheSize()
+        DiagnosticLogger.shared.info(
+            category: .storage,
+            event: "storage.clear_media_cache",
+            fields: [("freedBytes", "\(previousSize)")]
+        )
         return previousSize
     }
 
@@ -316,8 +326,20 @@ public final class StorageHygieneManager: ObservableObject {
         // 清理由于删除文件留下的空子目录
         cleanUpEmptySubdirectories(at: mediaDirectory)
 
+        let beforeSize = currentCacheSizeBytes
         persistMessages()
         recalculateCacheSize()
+        if totalFreed > 0 {
+            DiagnosticLogger.shared.info(
+                category: .storage,
+                event: "storage.lru_evict",
+                fields: [
+                    ("beforeBytes", "\(beforeSize)"),
+                    ("freedBytes", "\(totalFreed)"),
+                    ("afterBytes", "\(currentCacheSizeBytes)")
+                ]
+            )
+        }
         return totalFreed
     }
 

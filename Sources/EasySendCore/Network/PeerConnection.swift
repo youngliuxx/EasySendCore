@@ -6,6 +6,9 @@ import os
 public final class PeerConnection: @unchecked Sendable {
     private let logger = Logger(subsystem: "EasySend", category: "PeerConnection")
     public let connection: NWConnection
+    public let connectionId: String
+    public let direction: String
+    public let createdAt: Date
     private let queue = DispatchQueue(label: "com.easysend.peerconnection.queue")
     private var receiveBuffer = Data()
 
@@ -13,12 +16,36 @@ public final class PeerConnection: @unchecked Sendable {
     private var isDisconnected = false
     private var _isViable = true
     private var hasBeenReady = false
+    private var _currentLinkSnapshot: ConnectionLinkSnapshot = .empty
+    private var _didSeeBetterPath = false
+    private var _maxReceiveBufferBytes = 0
     private var readyContinuations: [UUID: @Sendable (Result<Void, Error>) -> Void] = [:]
 
     public var onMessageReceived: ((EasyMessage) -> Void)?
     public var onFrameReceived: (@Sendable (EasyFrame) -> Void)?
     public var onDisconnected: (() -> Void)?
     public var onViabilityChanged: (@Sendable (Bool) -> Void)?
+
+    /// 当前连接的最新底层链路快照（Wi-Fi / AWDL / 蓝牙受限 / VPN 等）
+    public var currentLinkSnapshot: ConnectionLinkSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return _currentLinkSnapshot
+    }
+
+    /// 系统是否曾经通知过存在更优路径（如可切换 AWDL）
+    public var didSeeBetterPath: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _didSeeBetterPath
+    }
+
+    /// 接收缓冲区峰值字节数
+    public var maxReceiveBufferBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _maxReceiveBufferBytes
+    }
 
     /// 当前网络路径是否可用
     public var isViable: Bool {
@@ -46,27 +73,171 @@ public final class PeerConnection: @unchecked Sendable {
         return false
     }
 
-    public init(connection: NWConnection) {
+    public init(connection: NWConnection, direction: String = "outbound") {
         self.connection = connection
+        self.connectionId = String(UUID().uuidString.prefix(8))
+        self.direction = direction
+        self.createdAt = Date()
+        self._currentLinkSnapshot = ConnectionLinkSnapshot(path: connection.currentPath)
+    }
+
+    /// 开始一次内核 TCP 数据传输报告采集
+    public func startDataTransferReport() -> NWConnection.PendingDataTransferReport {
+        connection.startDataTransferReport()
+    }
+
+    /// 收集内核 TCP 传输质量指标（RTT / 重传 / 乱序 / 无线制式）
+    public func collectTransferMetrics(
+        from pending: NWConnection.PendingDataTransferReport
+    ) async -> TransferTCPMetrics? {
+        await withCheckedContinuation { continuation in
+            pending.collect(queue: queue) { report in
+                continuation.resume(returning: TransferTCPMetrics(report: report))
+            }
+        }
     }
 
     /// 启动连接并开始接收数据流
     public func start() {
+        let diag = DiagnosticLogger.shared
+        diag.info(
+            category: .connection,
+            event: "conn.start",
+            fields: [
+                ("conn", connectionId),
+                ("dir", direction),
+                ("target", NetworkDiagnostics.describeEndpoint(connection.endpoint))
+            ]
+        )
+
+        connection.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let snapshot = ConnectionLinkSnapshot(path: path)
+            self.lock.lock()
+            let changed = self._currentLinkSnapshot != snapshot
+            self._currentLinkSnapshot = snapshot
+            self.lock.unlock()
+            if changed {
+                var fields: [(String, String)] = [
+                    ("conn", self.connectionId),
+                    ("dir", self.direction)
+                ]
+                fields.append(contentsOf: snapshot.toLogFields())
+                DiagnosticLogger.shared.info(
+                    category: .connection,
+                    event: "conn.path_changed",
+                    fields: fields
+                )
+            }
+        }
+
+        connection.betterPathUpdateHandler = { [weak self] available in
+            guard let self else { return }
+            self.lock.lock()
+            if available {
+                self._didSeeBetterPath = true
+            }
+            let snapshot = self._currentLinkSnapshot
+            self.lock.unlock()
+
+            DiagnosticLogger.shared.info(
+                category: .connection,
+                event: "conn.better_path",
+                fields: [
+                    ("conn", self.connectionId),
+                    ("dir", self.direction),
+                    ("available", "\(available)"),
+                    ("medium", snapshot.medium.rawValue),
+                    ("iface", "\(snapshot.primaryInterfaceName)(\(snapshot.primaryInterfaceType))")
+                ]
+            )
+        }
+
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
+            case .preparing:
+                DiagnosticLogger.shared.debug(
+                    category: .connection,
+                    event: "conn.preparing",
+                    fields: [("conn", self.connectionId), ("dir", self.direction)]
+                )
+            case .waiting(let error):
+                DiagnosticLogger.shared.warning(
+                    category: .connection,
+                    event: "conn.waiting",
+                    fields: [
+                        ("conn", self.connectionId),
+                        ("dir", self.direction),
+                        ("err", error.localizedDescription)
+                    ]
+                )
             case .ready:
+                let snapshot = ConnectionLinkSnapshot(path: self.connection.currentPath)
                 self.lock.lock()
                 self.hasBeenReady = true
+                self._currentLinkSnapshot = snapshot
                 self.lock.unlock()
+
+                var readyFields: [(String, String)] = [
+                    ("conn", self.connectionId),
+                    ("dir", self.direction),
+                    ("ageMs", String(format: "%.1f", Date().timeIntervalSince(self.createdAt) * 1000.0))
+                ]
+                readyFields.append(contentsOf: snapshot.toLogFields())
+                DiagnosticLogger.shared.info(
+                    category: .connection,
+                    event: "conn.ready",
+                    fields: readyFields
+                )
                 self.logger.info("TCP 连接成功建立，开始监听数据流")
+
+                // 采集建连报告（DNS/mDNS 解析耗时、候选端点、代理状态、TCP 握手 RTT）
+                self.connection.requestEstablishmentReport(queue: self.queue) { [weak self] report in
+                    guard let self, let report else { return }
+                    let summary = EstablishmentSummary(report: report)
+                    var fields: [(String, String)] = [
+                        ("conn", self.connectionId),
+                        ("dir", self.direction)
+                    ]
+                    fields.append(contentsOf: summary.toLogFields())
+                    DiagnosticLogger.shared.info(
+                        category: .connection,
+                        event: "conn.establish",
+                        fields: fields
+                    )
+                }
+
                 self.resumeReadyContinuations(success: true)
                 self.startReceiving()
             case .failed(let error):
+                let snapshot = self.currentLinkSnapshot
+                DiagnosticLogger.shared.error(
+                    category: .connection,
+                    event: "conn.failed",
+                    fields: [
+                        ("conn", self.connectionId),
+                        ("dir", self.direction),
+                        ("medium", snapshot.medium.rawValue),
+                        ("iface", snapshot.primaryInterfaceName),
+                        ("ageSec", String(format: "%.1f", Date().timeIntervalSince(self.createdAt))),
+                        ("err", error.localizedDescription)
+                    ]
+                )
                 self.logger.error("TCP 连接异常断开: \(error.localizedDescription)")
                 self.resumeReadyContinuations(success: false, error: error)
                 self.handleDisconnection()
             case .cancelled:
+                DiagnosticLogger.shared.info(
+                    category: .connection,
+                    event: "conn.cancelled",
+                    fields: [
+                        ("conn", self.connectionId),
+                        ("dir", self.direction),
+                        ("ageSec", String(format: "%.1f", Date().timeIntervalSince(self.createdAt))),
+                        ("maxRecvBuf", "\(self.maxReceiveBufferBytes)")
+                    ]
+                )
                 self.logger.info("TCP 连接正常关闭")
                 self.resumeReadyContinuations(
                     success: false,
@@ -82,7 +253,21 @@ public final class PeerConnection: @unchecked Sendable {
             self.lock.lock()
             self._isViable = viable
             let shouldDisconnect = !viable && self.hasBeenReady
+            let snapshot = self._currentLinkSnapshot
             self.lock.unlock()
+
+            DiagnosticLogger.shared.info(
+                category: .connection,
+                event: "conn.viability",
+                fields: [
+                    ("conn", self.connectionId),
+                    ("dir", self.direction),
+                    ("viable", "\(viable)"),
+                    ("willDisconnect", "\(shouldDisconnect)"),
+                    ("medium", snapshot.medium.rawValue),
+                    ("iface", snapshot.primaryInterfaceName)
+                ]
+            )
 
             self.onViabilityChanged?(viable)
             if shouldDisconnect {
@@ -201,13 +386,33 @@ public final class PeerConnection: @unchecked Sendable {
 
             if let content, !content.isEmpty {
                 self.receiveBuffer.append(content)
+                let bufCount = self.receiveBuffer.count
+                self.lock.lock()
+                if bufCount > self._maxReceiveBufferBytes {
+                    self._maxReceiveBufferBytes = bufCount
+                }
+                self.lock.unlock()
+
                 // 持续拆解缓冲区中可能积攒的多个完整帧（粘包处理）
-                while let frame = try? EasyFrame.decode(from: &self.receiveBuffer) {
-                    if let message = EasyMessage.from(frame: frame) {
-                        self.onMessageReceived?(message)
-                    } else {
-                        self.onFrameReceived?(frame)
+                do {
+                    while let frame = try EasyFrame.decode(from: &self.receiveBuffer) {
+                        if let message = EasyMessage.from(frame: frame) {
+                            self.onMessageReceived?(message)
+                        } else {
+                            self.onFrameReceived?(frame)
+                        }
                     }
+                } catch {
+                    DiagnosticLogger.shared.warning(
+                        category: .connection,
+                        event: "conn.decode_error",
+                        fields: [
+                            ("conn", self.connectionId),
+                            ("dir", self.direction),
+                            ("bufBytes", "\(self.receiveBuffer.count)"),
+                            ("err", error.localizedDescription)
+                        ]
+                    )
                 }
             }
 

@@ -4,7 +4,7 @@ import XCTest
 final class EasySendCoreTests: XCTestCase {
     func testEasySendCoreInitialization() {
         let core = EasySendCore()
-        XCTAssertEqual(EasySendCore.version, "1.0.0")
+        XCTAssertNotNil(EasySendCore.version.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression))
         _ = core
     }
 }

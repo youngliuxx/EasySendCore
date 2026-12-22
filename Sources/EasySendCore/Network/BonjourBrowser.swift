@@ -43,10 +43,11 @@ public final class BonjourBrowser: Sendable {
         )
         let browser = NWBrowser(for: descriptor, using: params)
 
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
+        browser.browseResultsChangedHandler = { [weak self] results, changes in
             guard let self else { return }
             var discoveredMap: [String: PeerDevice] = [:]
             var endpointsMap: [String: NWEndpoint] = [:]
+            var winningInterfacesMap: [String: String] = [:]
 
             for result in results {
                 if let (peer, endpoint) = Self.parsePeer(
@@ -54,10 +55,75 @@ public final class BonjourBrowser: Sendable {
                     metadata: result.metadata,
                     currentDeviceId: currentDeviceId
                 ) {
+                    let ifaceDesc = result.interfaces.map { NetworkDiagnostics.describeInterface($0) }.joined(separator: ",")
                     if discoveredMap[peer.id] == nil {
                         discoveredMap[peer.id] = peer
                         endpointsMap[peer.id] = endpoint
+                        winningInterfacesMap[peer.id] = ifaceDesc.isEmpty ? "none" : ifaceDesc
+                    } else {
+                        // 暴露同一设备在多网卡（如 en0 + awdl0）同时被发现时的竞争情况
+                        DiagnosticLogger.shared.info(
+                            category: .discovery,
+                            event: "browser.multi_interface_peer",
+                            fields: [
+                                ("peer", DiagnosticLogger.shortId(peer.id)),
+                                ("type", peer.deviceType.rawValue),
+                                ("keptIfaces", winningInterfacesMap[peer.id] ?? "none"),
+                                ("ignoredIfaces", ifaceDesc.isEmpty ? "none" : ifaceDesc),
+                                ("ignoredEp", NetworkDiagnostics.describeEndpoint(endpoint))
+                            ]
+                        )
                     }
+                }
+            }
+
+            // 仅记录增量变更，避免无变化时刷屏
+            for change in changes {
+                switch change {
+                case .added(let result):
+                    let parsed = Self.parsePeer(endpoint: result.endpoint, metadata: result.metadata, currentDeviceId: currentDeviceId)
+                    let ifaceDesc = result.interfaces.map { NetworkDiagnostics.describeInterface($0) }.joined(separator: ",")
+                    DiagnosticLogger.shared.info(
+                        category: .discovery,
+                        event: "browser.added",
+                        fields: [
+                            ("peer", parsed.map { DiagnosticLogger.shortId($0.0.id) } ?? "self_or_invalid"),
+                            ("type", parsed?.0.deviceType.rawValue ?? "none"),
+                            ("ifaces", ifaceDesc.isEmpty ? "none" : ifaceDesc),
+                            ("ep", NetworkDiagnostics.describeEndpoint(result.endpoint))
+                        ]
+                    )
+                case .removed(let result):
+                    let parsed = Self.parsePeer(endpoint: result.endpoint, metadata: result.metadata, currentDeviceId: currentDeviceId)
+                    let ifaceDesc = result.interfaces.map { NetworkDiagnostics.describeInterface($0) }.joined(separator: ",")
+                    DiagnosticLogger.shared.info(
+                        category: .discovery,
+                        event: "browser.removed",
+                        fields: [
+                            ("peer", parsed.map { DiagnosticLogger.shortId($0.0.id) } ?? "self_or_invalid"),
+                            ("ifaces", ifaceDesc.isEmpty ? "none" : ifaceDesc),
+                            ("ep", NetworkDiagnostics.describeEndpoint(result.endpoint))
+                        ]
+                    )
+                case .changed(let oldResult, let newResult, let flags):
+                    let parsed = Self.parsePeer(endpoint: newResult.endpoint, metadata: newResult.metadata, currentDeviceId: currentDeviceId)
+                    let oldIfaces = oldResult.interfaces.map { NetworkDiagnostics.describeInterface($0) }.joined(separator: ",")
+                    let newIfaces = newResult.interfaces.map { NetworkDiagnostics.describeInterface($0) }.joined(separator: ",")
+                    DiagnosticLogger.shared.info(
+                        category: .discovery,
+                        event: "browser.changed",
+                        fields: [
+                            ("peer", parsed.map { DiagnosticLogger.shortId($0.0.id) } ?? "self_or_invalid"),
+                            ("flags", "\(flags.rawValue)"),
+                            ("oldIfaces", oldIfaces.isEmpty ? "none" : oldIfaces),
+                            ("newIfaces", newIfaces.isEmpty ? "none" : newIfaces),
+                            ("ep", NetworkDiagnostics.describeEndpoint(newResult.endpoint))
+                        ]
+                    )
+                case .identical:
+                    break
+                @unknown default:
+                    break
                 }
             }
 
@@ -72,21 +138,40 @@ public final class BonjourBrowser: Sendable {
             switch newState {
             case .ready:
                 self.logger.info("Bonjour 浏览器就绪，正在探测局域网设备...")
+                DiagnosticLogger.shared.info(category: .discovery, event: "browser.ready")
             case .waiting(let error):
                 self.logger.warning("Bonjour 扫描等待网络路径恢复: \(error.localizedDescription)")
+                DiagnosticLogger.shared.warning(
+                    category: .discovery,
+                    event: "browser.waiting",
+                    fields: [("err", error.localizedDescription)]
+                )
             case .failed(let error):
                 self.logger.error("Bonjour 扫描异常: \(error.localizedDescription)")
+                DiagnosticLogger.shared.error(
+                    category: .discovery,
+                    event: "browser.failed",
+                    fields: [("err", error.localizedDescription)]
+                )
             default:
                 break
             }
         }
 
         state.browser = browser
+        DiagnosticLogger.shared.info(
+            category: .discovery,
+            event: "browser.start",
+            fields: [("p2p", "true"), ("prohibited", "cellular"), ("self", DiagnosticLogger.shortId(currentDeviceId))]
+        )
         browser.start(queue: browserQueue)
     }
 
     /// 停止扫描
     public func stopBrowsing() {
+        if state.browser != nil {
+            DiagnosticLogger.shared.info(category: .discovery, event: "browser.stop")
+        }
         state.browser?.cancel()
         state.browser = nil
     }

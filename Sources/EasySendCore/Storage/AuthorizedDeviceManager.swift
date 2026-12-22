@@ -44,10 +44,12 @@ public final class AuthorizedDeviceManager: ObservableObject {
     ) {
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty else { return }
+        let isUpgrade: Bool
         if let index = authorizedDevices.firstIndex(where: {
             $0.id == trimmedId || (!trimmedId.isEmpty && ($0.id.hasPrefix(trimmedId) || trimmedId.hasPrefix($0.id)))
         }) {
             var existing = authorizedDevices[index]
+            isUpgrade = trimmedId.count > existing.id.count
             // 若新 ID 长度更完整 (如 36 位 UUID 替换历史 8 位 shortId)，升级为完整 ID
             if trimmedId.count > existing.id.count {
                 let oldId = existing.id
@@ -76,6 +78,7 @@ public final class AuthorizedDeviceManager: ObservableObject {
             }
             authorizedDevices[index] = existing
         } else {
+            isUpgrade = false
             let validAlias: String? = {
                 guard let customAlias else { return nil }
                 let trimmed = customAlias.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,6 +96,15 @@ public final class AuthorizedDeviceManager: ObservableObject {
             authorizedDevices.append(newDevice)
         }
         saveToStorage()
+        DiagnosticLogger.shared.info(
+            category: .pairing,
+            event: "pairing.authorized",
+            fields: [
+                ("peer", DiagnosticLogger.shortId(trimmedId)),
+                ("type", deviceType.rawValue),
+                ("isUpgrade", "\(isUpgrade)")
+            ]
+        )
     }
 
     /// 授权或保存 AuthorizedDevice 对象
@@ -135,6 +147,14 @@ public final class AuthorizedDeviceManager: ObservableObject {
         }
 
         saveToStorage()
+        DiagnosticLogger.shared.info(
+            category: .pairing,
+            event: "pairing.alias_updated",
+            fields: [
+                ("peer", DiagnosticLogger.shortId(deviceId)),
+                ("cleared", "\(newAlias == nil)")
+            ]
+        )
         return true
     }
 
@@ -184,6 +204,11 @@ public final class AuthorizedDeviceManager: ObservableObject {
     public func revoke(deviceId: String) {
         authorizedDevices.removeAll(where: { $0.id == deviceId })
         saveToStorage()
+        DiagnosticLogger.shared.info(
+            category: .pairing,
+            event: "pairing.revoked",
+            fields: [("peer", DiagnosticLogger.shortId(deviceId))]
+        )
     }
 
     /// 清空所有授权缓存
