@@ -4,6 +4,13 @@
 
 零第三方依赖，基于 Apple 原生框架（`Network`、`CryptoKit`、`Security`、`Combine`、`Foundation`）构建，完整启用 Swift 5.10 `StrictConcurrency`。
 
+## 客户端下载
+
+基于 EasySendCore 构建的官方应用 **EasySend** 现已提供双端下载，支持同一局域网下 macOS、iPhone 与 iPad 之间免配置自动发现、高速直传大文件/图片及实时协同：
+
+- **iOS / iPadOS**：[前往 App Store 下载 EasySend](https://apps.apple.com/us/app/easysend-lan-file-transfer/id6848445462)（iOS 17.0+ / iPadOS 17.0+）
+- **macOS**：[直接下载 EasySend.dmg（v1.1.0）](https://github.com/youngliuxx/EasySendCore/releases/download/1.1.0/EasySend.dmg)（macOS 12.0+，Developer ID 签名；历史版本见 [GitHub Releases](https://github.com/youngliuxx/EasySendCore/releases)）
+
 ## 核心模块
 
 | 模块目录 | 职责说明 |
