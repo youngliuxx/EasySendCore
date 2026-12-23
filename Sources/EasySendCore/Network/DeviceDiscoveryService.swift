@@ -1169,6 +1169,15 @@ public final class DeviceDiscoveryService: ObservableObject {
                 )
                 try? await ChatStorageService.shared.appendMessage(incoming)
                 NotificationCenter.default.post(name: .chatMessagesUpdated, object: senderDeviceId)
+                NotificationCenter.default.post(
+                    name: .incomingChatMessageReceived,
+                    object: senderDeviceId,
+                    userInfo: [
+                        EasySendNotificationKey.deviceId: senderDeviceId,
+                        EasySendNotificationKey.messageId: messageId.uuidString,
+                        EasySendNotificationKey.payloadType: (isImage ? ChatMessage.PayloadType.image : ChatMessage.PayloadType.file).rawValue
+                    ]
+                )
             }
         }
 
@@ -1777,6 +1786,15 @@ public final class DeviceDiscoveryService: ObservableObject {
             // 联动设置中心的「接收普通消息自动写入系统剪贴板」开关
             let clipboardWritten = StorageHygieneManager.shared.handleIncomingMessage(incomingMsg)
             NotificationCenter.default.post(name: .chatMessagesUpdated, object: senderDeviceId)
+            NotificationCenter.default.post(
+                name: .incomingChatMessageReceived,
+                object: senderDeviceId,
+                userInfo: [
+                    EasySendNotificationKey.deviceId: senderDeviceId,
+                    EasySendNotificationKey.messageId: id.uuidString,
+                    EasySendNotificationKey.payloadType: ChatMessage.PayloadType.text.rawValue
+                ]
+            )
             HapticFeedbackService.shared.triggerSuccessFeedback()
             let snap = peerConn.currentLinkSnapshot
             // 隐私脱敏：绝不记录聊天正文内容，仅记录字符数

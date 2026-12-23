@@ -274,12 +274,10 @@ public final class StorageHygieneManager: ObservableObject {
                     relPath = fileURL.lastPathComponent
                 }
 
-                // 优先查找关联消息的 lastAccessedAt
+                // 优先查找关联消息的 lastAccessedAt (精确匹配相对路径，仅历史无目录前缀路径才按文件名兜底)
+                let fileName = fileURL.lastPathComponent
                 let matchedMessage = messages.first(where: { msg in
-                    if let path = msg.localRelativePath {
-                        return path == relPath || path.hasSuffix(fileURL.lastPathComponent)
-                    }
-                    return false
+                    Self.matches(messagePath: msg.localRelativePath, candidateRelPath: relPath, fileName: fileName)
                 })
 
                 let accessDate = matchedMessage?.lastAccessedAt
@@ -311,10 +309,14 @@ public final class StorageHygieneManager: ObservableObject {
                 totalFreed += candidate.size
                 currentSize -= candidate.size
 
-                // 将关联消息状态标记为 .evicted
+                // 将关联消息状态标记为 .evicted (防止不同设备同名文件互相误伤)
+                let candidateFileName = candidate.url.lastPathComponent
                 for i in 0..<messages.count {
-                    if let path = messages[i].localRelativePath,
-                       path == candidate.relativePath || path.hasSuffix(candidate.url.lastPathComponent) {
+                    if Self.matches(
+                        messagePath: messages[i].localRelativePath,
+                        candidateRelPath: candidate.relativePath,
+                        fileName: candidateFileName
+                    ) {
                         messages[i].transferStatus = .evicted
                     }
                 }
@@ -398,6 +400,14 @@ public final class StorageHygieneManager: ObservableObject {
            let decoded = try? JSONDecoder().decode([ChatMessage].self, from: data) {
             self.messages = decoded
         }
+    }
+
+    private static func matches(messagePath: String?, candidateRelPath: String, fileName: String) -> Bool {
+        guard let path = messagePath, !path.isEmpty else { return false }
+        if path == candidateRelPath {
+            return true
+        }
+        return !path.contains("/") && path == fileName
     }
 
     private func cleanUpEmptySubdirectories(at directory: URL) {

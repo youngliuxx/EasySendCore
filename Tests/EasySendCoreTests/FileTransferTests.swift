@@ -111,8 +111,8 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(frames.first?.type, .fileTransferPreflight)
         XCTAssertEqual(frames.last?.type, .fileTransferComplete)
 
-        // 验证接收端落盘文件位置与 SHA-256
-        let expectedRelativePath = "Media/sender-device-5mb/\(messageId.uuidString).zip"
+        // 验证接收端落盘文件位置 (保留原始文件名) 与 SHA-256
+        let expectedRelativePath = "Media/sender-device-5mb/archive_5mb.zip"
         let receivedFileURL = receiverBase.appendingPathComponent(expectedRelativePath)
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: receivedFileURL.path), "接收端最终落盘文件必须存在")
@@ -155,7 +155,7 @@ final class FileTransferTests: XCTestCase {
             }
         )
 
-        let expectedPath = "Media/sender-device-700k/\(messageId.uuidString).heic"
+        let expectedPath = "Media/sender-device-700k/photo.heic"
         let receivedURL = receiverBase.appendingPathComponent(expectedPath)
         XCTAssertTrue(FileManager.default.fileExists(atPath: receivedURL.path))
 
@@ -235,7 +235,7 @@ final class FileTransferTests: XCTestCase {
         )
 
         // 验证接收端未产生任何最终媒体文件
-        let expectedDest = receiverBase.appendingPathComponent("Media/sender-cancel/\(messageId.uuidString).mp4")
+        let expectedDest = receiverBase.appendingPathComponent("Media/sender-cancel/big_video.mp4")
         XCTAssertFalse(FileManager.default.fileExists(atPath: expectedDest.path), "取消的会话严禁生成落盘文件")
     }
 
@@ -717,5 +717,115 @@ final class FileTransferTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmp1.path), "device-X 的会话 1 临时文件必须被物理擦除")
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmp2.path), "device-X 的会话 2 临时文件必须被物理擦除")
         XCTAssertTrue(FileManager.default.fileExists(atPath: tmp3.path), "device-Y 的会话 3 临时文件必须完好保留")
+    }
+
+    // MARK: - 5. 原始文件名保留、重名自动编号与路径穿越清洗测试
+
+    func testOriginalFileNamePreservation_UnicodeAndSpecialNames() async throws {
+        let senderBase = tempDir.appendingPathComponent("SenderUnicode")
+        let receiverBase = tempDir.appendingPathComponent("ReceiverUnicode")
+        let sender = FileTransferPipeline(baseDirectory: senderBase, currentDeviceId: "sender-unicode", currentDeviceName: "Mac")
+        let receiver = FileTransferPipeline(baseDirectory: receiverBase, currentDeviceId: "receiver-unicode", currentDeviceName: "iPhone")
+
+        let names = ["季度报告 2026.pdf", "archive.tar.gz", "README"]
+        for name in names {
+            let src = try createTestFile(named: name, size: 1024)
+            let expectedHash = try computeSHA256(for: src)
+            _ = try await sender.enqueueSend(fileURL: src, messageId: UUID(), to: "receiver-unicode") { frame in
+                try await receiver.handleIncomingFrame(frame)
+            }
+            let receivedURL = receiverBase.appendingPathComponent("Media/sender-unicode/\(name)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: receivedURL.path), "应保留原始文件名: \(name)")
+            XCTAssertEqual(try computeSHA256(for: receivedURL), expectedHash)
+        }
+    }
+
+    func testDuplicateFileName_AutoNumbersWithoutOverwriting() async throws {
+        let receiverBase = tempDir.appendingPathComponent("ReceiverDup")
+        let pipeline = FileTransferPipeline(baseDirectory: receiverBase)
+
+        let payloads = [
+            Data("first-version-content".utf8),
+            Data("second-version-content-longer".utf8),
+            Data("third-version-payload".utf8)
+        ]
+
+        var savedRelPaths: [String] = []
+        for data in payloads {
+            let sessionId = UUID()
+            let messageId = UUID()
+            try await pipeline.handleIncomingStart(payload: FileTransferDTO.FileStartPayload(
+                sessionId: sessionId,
+                messageId: messageId,
+                senderDeviceId: "dev-dup",
+                senderName: "Sender",
+                fileName: "report.pdf",
+                fileSize: Int64(data.count),
+                isImage: false,
+                totalChunks: 1
+            ))
+            try await pipeline.handleIncomingChunk(
+                header: FileTransferDTO.ChunkHeader(sessionId: sessionId, chunkIndex: 0),
+                chunkData: data
+            )
+            let relPath = try await pipeline.handleIncomingComplete(
+                payload: FileTransferDTO.FileCompletePayload(sessionId: sessionId, messageId: messageId)
+            )
+            savedRelPaths.append(relPath)
+        }
+
+        XCTAssertEqual(savedRelPaths, [
+            "Media/dev-dup/report.pdf",
+            "Media/dev-dup/report (1).pdf",
+            "Media/dev-dup/report (2).pdf"
+        ])
+
+        for (relPath, expectedData) in zip(savedRelPaths, payloads) {
+            let fileURL = receiverBase.appendingPathComponent(relPath)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+            XCTAssertEqual(try Data(contentsOf: fileURL), expectedData, "重名自动编号后先前文件严禁被覆盖")
+        }
+    }
+
+    func testMaliciousFileName_PathTraversalSanitized() async throws {
+        let receiverBase = tempDir.appendingPathComponent("ReceiverMaliciousName")
+        let pipeline = FileTransferPipeline(baseDirectory: receiverBase)
+        let mediaBase = receiverBase.appendingPathComponent("Media/dev-mal", isDirectory: true).standardizedFileURL
+
+        let maliciousNames = ["../../etc/passwd", "..\\..\\evil.sh"]
+        for badName in maliciousNames {
+            let sessionId = UUID()
+            let messageId = UUID()
+            let data = Data("benign".utf8)
+            try await pipeline.handleIncomingStart(payload: FileTransferDTO.FileStartPayload(
+                sessionId: sessionId,
+                messageId: messageId,
+                senderDeviceId: "dev-mal",
+                senderName: "Attacker",
+                fileName: badName,
+                fileSize: Int64(data.count),
+                isImage: false,
+                totalChunks: 1
+            ))
+            try await pipeline.handleIncomingChunk(
+                header: FileTransferDTO.ChunkHeader(sessionId: sessionId, chunkIndex: 0),
+                chunkData: data
+            )
+            let relPath = try await pipeline.handleIncomingComplete(
+                payload: FileTransferDTO.FileCompletePayload(sessionId: sessionId, messageId: messageId)
+            )
+            let finalURL = receiverBase.appendingPathComponent(relPath).standardizedFileURL
+            XCTAssertTrue(finalURL.path.hasPrefix(mediaBase.path + "/"), "恶意文件名必须锁死在设备媒体目录下: \(relPath)")
+            XCTAssertFalse(finalURL.path.contains(".."))
+        }
+
+        let sanitizedDot = ChunkWriter.sanitizeFileName("..", fallbackId: UUID())
+        XCTAssertTrue(sanitizedDot.hasPrefix("file_"))
+        let sanitizedEmpty = ChunkWriter.sanitizeFileName("   ", fallbackId: UUID())
+        XCTAssertTrue(sanitizedEmpty.hasPrefix("file_"))
+        let longName = String(repeating: "中", count: 120) + ".pdf"
+        let sanitizedLong = ChunkWriter.sanitizeFileName(longName, fallbackId: UUID())
+        XCTAssertTrue(sanitizedLong.hasSuffix(".pdf"))
+        XCTAssertLessThanOrEqual(sanitizedLong.utf8.count, 240)
     }
 }

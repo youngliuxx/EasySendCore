@@ -295,4 +295,36 @@ final class StorageHygieneTests: XCTestCase {
         XCTAssertEqual(hygieneManager.message(for: msg.id)?.transferStatus, .success)
         XCTAssertEqual(hygieneManager.currentCacheSizeBytes, size1GB)
     }
+
+    // MARK: - 8. 跨设备同名文件 LRU 淘汰隔离测试
+
+    func testLRUEviction_SameFileNameAcrossDifferentDevices_OnlyEvictsOldestDevice() throws {
+        let now = Date()
+        let size1_1GB: Int64 = 1_181_116_006 // ~1.1GB
+
+        let (urlOld, msgOld) = try hygieneManager.injectSimulatedMediaFile(
+            name: "photo.jpg",
+            sizeBytes: size1_1GB,
+            lastAccessDate: now.addingTimeInterval(-86400 * 3),
+            subfolder: "device-A",
+            peerDeviceId: "device-A"
+        )
+
+        let (urlNew, msgNew) = try hygieneManager.injectSimulatedMediaFile(
+            name: "photo.jpg",
+            sizeBytes: size1_1GB,
+            lastAccessDate: now.addingTimeInterval(-60),
+            subfolder: "device-B",
+            peerDeviceId: "device-B"
+        )
+
+        XCTAssertTrue(hygieneManager.currentCacheSizeBytes > StorageHygieneManager.softLimitBytes)
+
+        let freedBytes = hygieneManager.performLRUEvictionIfNeeded()
+        XCTAssertEqual(freedBytes, size1_1GB)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: urlOld.path), "较旧设备 A 的 photo.jpg 应被淘汰")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: urlNew.path), "较新设备 B 的同名 photo.jpg 应完好保留")
+        XCTAssertEqual(hygieneManager.message(for: msgOld.id)?.transferStatus, .evicted, "仅设备 A 的消息应标记为 .evicted")
+        XCTAssertEqual(hygieneManager.message(for: msgNew.id)?.transferStatus, .success, "设备 B 的同名文件消息严禁被误标为 .evicted")
+    }
 }
