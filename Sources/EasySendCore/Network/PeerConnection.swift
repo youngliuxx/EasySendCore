@@ -12,6 +12,13 @@ public final class PeerConnection: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.easysend.peerconnection.queue")
     private var receiveBuffer = Data()
 
+    /// 单次 socket 接收缓冲上限：256 KB（与默认分块大小对齐，减少拼包回调与拷贝次数）
+    public static let receiveBufferLength: Int = 262_144
+    /// 接收端背压高水位（未消费帧数，约 4 MB）
+    public static let receiveHighWatermark: Int = 16
+    /// 接收端背压低水位（未消费帧数，约 2 MB）
+    public static let receiveLowWatermark: Int = 8
+
     private let lock = NSLock()
     private var isDisconnected = false
     private var _isViable = true
@@ -19,6 +26,13 @@ public final class PeerConnection: @unchecked Sendable {
     private var _currentLinkSnapshot: ConnectionLinkSnapshot = .empty
     private var _didSeeBetterPath = false
     private var _maxReceiveBufferBytes = 0
+    private var _enableReceiveBackpressure = false
+    private var _pendingInboundFrames = 0
+    private var _isReceivePaused = false
+    private var inFlightSendCount = 0
+    private var inFlightSendError: Error?
+    private var sendSlotWaiters: [(limit: Int, continuation: CheckedContinuation<Void, Error>)] = []
+    private var flushWaiters: [CheckedContinuation<Void, Error>] = []
     private var readyContinuations: [UUID: @Sendable (Result<Void, Error>) -> Void] = [:]
 
     public var onMessageReceived: ((EasyMessage) -> Void)?
@@ -379,9 +393,155 @@ public final class PeerConnection: @unchecked Sendable {
         }
     }
 
-    /// 持续流式接收数据与安全拆包循环 (防粘包与半包)
+    /// 开启或关闭接收端水位背压（默认关闭，保持独立调用方兼容）
+    public func setReceiveBackpressureEnabled(_ enabled: Bool) {
+        lock.lock()
+        _enableReceiveBackpressure = enabled
+        let shouldResume = !enabled && _isReceivePaused && !isDisconnected
+        if shouldResume {
+            _isReceivePaused = false
+        }
+        lock.unlock()
+
+        if shouldResume {
+            queue.async { [weak self] in
+                self?.startReceiving()
+            }
+        }
+    }
+
+    /// 通知连接层已消费一个入站帧，低于低水位时恢复底层 TCP 接收
+    public func markFrameConsumed() {
+        lock.lock()
+        if _pendingInboundFrames > 0 {
+            _pendingInboundFrames -= 1
+        }
+        let shouldResume = _isReceivePaused && !isDisconnected && _pendingInboundFrames <= Self.receiveLowWatermark
+        if shouldResume {
+            _isReceivePaused = false
+        }
+        lock.unlock()
+
+        if shouldResume {
+            queue.async { [weak self] in
+                self?.startReceiving()
+            }
+        }
+    }
+
+    /// 发送底层二进制协议帧数据（严格 FIFO 滑动窗口流水线，不阻塞等待前序帧逐块完成）
+    public func sendPipelined(frame: EasyFrame, maxInFlight: Int = 4) async throws {
+        let limit = max(1, maxInFlight)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if let existingError = inFlightSendError {
+                lock.unlock()
+                continuation.resume(throwing: existingError)
+                return
+            }
+            if isDisconnected {
+                lock.unlock()
+                continuation.resume(throwing: NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "网络连接已关闭"]))
+                return
+            }
+            if inFlightSendCount < limit {
+                inFlightSendCount += 1
+                lock.unlock()
+                continuation.resume()
+            } else {
+                sendSlotWaiters.append((limit: limit, continuation: continuation))
+                lock.unlock()
+            }
+        }
+
+        let encodedData = frame.encode()
+        connection.send(content: encodedData, completion: .contentProcessed { [weak self] error in
+            self?.completePipelinedSend(error: error)
+        })
+    }
+
+    /// 等待所有流水线在途发送帧完成 `contentProcessed` 确认
+    public func flushPipelinedSends() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if let existingError = inFlightSendError {
+                lock.unlock()
+                continuation.resume(throwing: existingError)
+                return
+            }
+            if isDisconnected {
+                lock.unlock()
+                continuation.resume(throwing: NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "网络连接已关闭"]))
+                return
+            }
+            if inFlightSendCount == 0 {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                flushWaiters.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
+
+    private func completePipelinedSend(error: Error?) {
+        var slotContinuationsToResume: [CheckedContinuation<Void, Error>] = []
+        var flushContinuationsToResume: [CheckedContinuation<Void, Error>] = []
+        var terminalError: Error?
+
+        lock.lock()
+        if inFlightSendCount > 0 {
+            inFlightSendCount -= 1
+        }
+        if let error {
+            self.logger.error("流水线数据发送失败: \(error.localizedDescription)")
+            if inFlightSendError == nil {
+                inFlightSendError = error
+            }
+            terminalError = inFlightSendError
+            slotContinuationsToResume = sendSlotWaiters.map { $0.continuation }
+            sendSlotWaiters.removeAll()
+            flushContinuationsToResume = flushWaiters
+            flushWaiters.removeAll()
+        } else if let existingError = inFlightSendError {
+            terminalError = existingError
+            slotContinuationsToResume = sendSlotWaiters.map { $0.continuation }
+            sendSlotWaiters.removeAll()
+            flushContinuationsToResume = flushWaiters
+            flushWaiters.removeAll()
+        } else {
+            while let first = sendSlotWaiters.first, inFlightSendCount < first.limit {
+                sendSlotWaiters.removeFirst()
+                inFlightSendCount += 1
+                slotContinuationsToResume.append(first.continuation)
+            }
+            if inFlightSendCount == 0 && !flushWaiters.isEmpty {
+                flushContinuationsToResume = flushWaiters
+                flushWaiters.removeAll()
+            }
+        }
+        lock.unlock()
+
+        if let terminalError {
+            for cont in slotContinuationsToResume {
+                cont.resume(throwing: terminalError)
+            }
+            for cont in flushContinuationsToResume {
+                cont.resume(throwing: terminalError)
+            }
+        } else {
+            for cont in slotContinuationsToResume {
+                cont.resume()
+            }
+            for cont in flushContinuationsToResume {
+                cont.resume()
+            }
+        }
+    }
+
+    /// 持续流式接收数据与安全拆包循环 (防粘包与半包，256KB 读取 + 可选背压)
     private func startReceiving() {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: Self.receiveBufferLength) { [weak self] content, _, isComplete, error in
             guard let self else { return }
 
             if let content, !content.isEmpty {
@@ -399,6 +559,11 @@ public final class PeerConnection: @unchecked Sendable {
                         if let message = EasyMessage.from(frame: frame) {
                             self.onMessageReceived?(message)
                         } else {
+                            self.lock.lock()
+                            if self._enableReceiveBackpressure {
+                                self._pendingInboundFrames += 1
+                            }
+                            self.lock.unlock()
                             self.onFrameReceived?(frame)
                         }
                     }
@@ -422,8 +587,18 @@ public final class PeerConnection: @unchecked Sendable {
                 self.logger.error("接收数据出错: \(error.localizedDescription)")
                 self.handleDisconnection()
             } else {
-                // 递归继续监听下一次网络读就绪
-                self.startReceiving()
+                var shouldPause = false
+                self.lock.lock()
+                if !self.isDisconnected && self._enableReceiveBackpressure && self._pendingInboundFrames >= Self.receiveHighWatermark {
+                    self._isReceivePaused = true
+                    shouldPause = true
+                }
+                self.lock.unlock()
+
+                if !shouldPause {
+                    // 递归继续监听下一次网络读就绪
+                    self.startReceiving()
+                }
             }
         }
     }
@@ -435,7 +610,21 @@ public final class PeerConnection: @unchecked Sendable {
             return
         }
         isDisconnected = true
+        _isReceivePaused = false
+        let disconnectError = inFlightSendError ?? NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "网络连接已关闭"])
+        inFlightSendError = disconnectError
+        let slotWaiters = sendSlotWaiters.map { $0.continuation }
+        sendSlotWaiters.removeAll()
+        let pendingFlushWaiters = flushWaiters
+        flushWaiters.removeAll()
         lock.unlock()
+
+        for waiter in slotWaiters {
+            waiter.resume(throwing: disconnectError)
+        }
+        for waiter in pendingFlushWaiters {
+            waiter.resume(throwing: disconnectError)
+        }
 
         connection.cancel()
         onDisconnected?()

@@ -220,6 +220,9 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
     public let currentDeviceId: String
     /// 本机设备名称
     public let currentDeviceName: String
+    /// 进度事件 UI 广播节流间隔（80ms，约 12.5 FPS），防止高速传输时主线程高频重绘
+    public static let progressBroadcastInterval: TimeInterval = 0.08
+
     /// 最小磁盘剩余空间保护门禁 (默认 1GB)
     public let minFreeDiskSpace: Int64
 
@@ -237,6 +240,7 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
         let fileName: String
         let expectedSize: Int64
         var lastSampleAt: CFAbsoluteTime
+        var lastProgressBroadcastAt: CFAbsoluteTime = 0
         var intervalBytes: Int64 = 0
         var intervalWriteMsSum: Double = 0.0
         var intervalWriteMsMax: Double = 0.0
@@ -461,6 +465,7 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             streamStart = CFAbsoluteTimeGetCurrent()
             let startTime = Date()
             var lastSampleTime = streamStart
+            var lastProgressBroadcastAt: CFAbsoluteTime = 0
             var intervalBytes: Int64 = 0
             var intervalSendMsSum = 0.0
             var intervalSendMsMax = 0.0
@@ -492,7 +497,9 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
                 }
 
                 let header = FileTransferDTO.ChunkHeader(sessionId: sessionId, chunkIndex: chunk.index)
-                var framePayload = header.encode()
+                let encodedHeader = header.encode()
+                var framePayload = Data(capacity: encodedHeader.count + chunk.data.count)
+                framePayload.append(encodedHeader)
                 framePayload.append(chunk.data)
 
                 let chunkSendStart = CFAbsoluteTimeGetCurrent()
@@ -540,7 +547,10 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
                     intervalChunks = 0
                 }
 
-                broadcast(.progress(sessionId: sessionId, transferredBytes: transferredBytes, bytesPerSecond: speed))
+                if now - lastProgressBroadcastAt >= Self.progressBroadcastInterval || transferredBytes >= fileSize {
+                    lastProgressBroadcastAt = now
+                    broadcast(.progress(sessionId: sessionId, transferredBytes: transferredBytes, bytesPerSecond: speed))
+                }
             }
 
             // 终态前取消检测
@@ -705,6 +715,8 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
 
         let transferred = await writer.writtenBytes
         let now = CFAbsoluteTimeGetCurrent()
+        var shouldBroadcastProgress = true
+        var bytesPerSecond = 0.0
         if var metrics = receiveMetrics[header.sessionId] {
             metrics.intervalBytes += Int64(chunkData.count)
             metrics.intervalWriteMsSum += writeMs
@@ -714,9 +726,11 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
             if writeMs > metrics.intervalWriteMsMax { metrics.intervalWriteMsMax = writeMs }
             if writeMs > metrics.totalWriteMsMax { metrics.totalWriteMsMax = writeMs }
 
+            let totalSec = max(0.001, now - metrics.startedAt)
+            bytesPerSecond = Double(transferred) / totalSec
+
             if now - metrics.lastSampleAt >= 2.0 {
                 let intervalSec = max(0.001, now - metrics.lastSampleAt)
-                let totalSec = max(0.001, now - metrics.startedAt)
                 let instantMBps = (Double(metrics.intervalBytes) / intervalSec) / (1024.0 * 1024.0)
                 let avgMBps = (Double(transferred) / totalSec) / (1024.0 * 1024.0)
                 let pct = metrics.expectedSize > 0 ? (Double(transferred) / Double(metrics.expectedSize)) * 100.0 : 0.0
@@ -740,10 +754,19 @@ public actor FileTransferPipeline: FileTransferPipelineProtocol {
                 metrics.intervalWriteMsMax = 0.0
                 metrics.intervalChunks = 0
             }
+
+            if now - metrics.lastProgressBroadcastAt >= Self.progressBroadcastInterval || transferred >= metrics.expectedSize {
+                metrics.lastProgressBroadcastAt = now
+                shouldBroadcastProgress = true
+            } else {
+                shouldBroadcastProgress = false
+            }
             receiveMetrics[header.sessionId] = metrics
         }
 
-        broadcast(.progress(sessionId: header.sessionId, transferredBytes: transferred, bytesPerSecond: 0.0))
+        if shouldBroadcastProgress {
+            broadcast(.progress(sessionId: header.sessionId, transferredBytes: transferred, bytesPerSecond: bytesPerSecond))
+        }
     }
 
     @discardableResult

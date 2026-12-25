@@ -528,4 +528,106 @@ final class NetworkResilienceTests: XCTestCase {
         XCTAssertTrue(manager.device(for: deviceId)?.isOnline ?? false)
         XCTAssertEqual(service.nearbyDevices.count, 1)
     }
+
+    func testPeerConnectionPipelinedSendAndReceiveBackpressureLoopbackTransfer() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EasySendPipelineLoopback_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let senderBase = tempDir.appendingPathComponent("Sender")
+        let receiverBase = tempDir.appendingPathComponent("Receiver")
+        let sender = FileTransferPipeline(
+            baseDirectory: senderBase,
+            currentDeviceId: "sender-loopback",
+            currentDeviceName: "Sender Mac"
+        )
+        let receiver = FileTransferPipeline(
+            baseDirectory: receiverBase,
+            currentDeviceId: "receiver-loopback",
+            currentDeviceName: "Receiver Mac"
+        )
+
+        // 6MB = 24 个 256KB 分块（> receiveHighWatermark 16，确保触发背压暂停与恢复）
+        let fileSize = 6 * 1024 * 1024
+        let testFile = tempDir.appendingPathComponent("loopback_6mb.bin")
+        var payload = Data(count: fileSize)
+        payload.withUnsafeMutableBytes { rawBuf in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<fileSize {
+                ptr[i] = UInt8(i & 0xFF)
+            }
+        }
+        try payload.write(to: testFile)
+        let originalHash = try ChunkReader.computeSHA256(for: testFile)
+
+        let (listener, clientPeer, serverPeer) = try await Self.makeReadyLoopbackPeerConnection()
+        defer {
+            clientPeer.close()
+            serverPeer.close()
+            listener.cancel()
+        }
+
+        let completedExp = expectation(description: "Receiver completes 6MB loopback transfer")
+        let completedOnce = LoopbackStateBox(false)
+        await receiver.addObserver { event in
+            if case .completed = event {
+                let shouldFulfill = completedOnce.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldFulfill {
+                    completedExp.fulfill()
+                }
+            }
+        }
+
+        var continuationBox: AsyncStream<EasyFrame>.Continuation?
+        let frameStream = AsyncStream<EasyFrame> { continuation in
+            continuationBox = continuation
+        }
+        guard let frameContinuation = continuationBox else {
+            XCTFail("无法创建接收帧流")
+            return
+        }
+
+        serverPeer.setReceiveBackpressureEnabled(true)
+        let receiveTask = Task.detached(priority: .userInitiated) {
+            for await frame in frameStream {
+                defer { serverPeer.markFrameConsumed() }
+                try? await receiver.handleIncomingFrame(frame)
+            }
+        }
+        serverPeer.onFrameReceived = { frame in
+            frameContinuation.yield(frame)
+        }
+        serverPeer.onDisconnected = {
+            frameContinuation.finish()
+        }
+
+        let messageId = UUID()
+        _ = try await sender.enqueueSend(
+            fileURL: testFile,
+            messageId: messageId,
+            to: "receiver-loopback",
+            frameSender: { frame in
+                if frame.type == .fileChunk {
+                    try await clientPeer.sendPipelined(frame: frame, maxInFlight: 4)
+                } else {
+                    try await clientPeer.flushPipelinedSends()
+                    try await clientPeer.send(frame: frame)
+                }
+            }
+        )
+
+        await fulfillment(of: [completedExp], timeout: 10.0)
+        frameContinuation.finish()
+        await receiveTask.value
+
+        let receivedURL = receiverBase.appendingPathComponent("Media/sender-loopback/loopback_6mb.bin")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receivedURL.path))
+        let receivedHash = try ChunkReader.computeSHA256(for: receivedURL)
+        XCTAssertEqual(receivedHash, originalHash, "4x 流水线发送 + 接收端水位背压下 6MB 数据应严格有序且哈希完全一致")
+    }
 }

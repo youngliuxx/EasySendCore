@@ -828,4 +828,72 @@ final class FileTransferTests: XCTestCase {
         XCTAssertTrue(sanitizedLong.hasSuffix(".pdf"))
         XCTAssertLessThanOrEqual(sanitizedLong.utf8.count, 240)
     }
+
+    func testProgressBroadcastIsThrottledWhileDeliveringFinalProgress() async throws {
+        let senderBase = tempDir.appendingPathComponent("SenderThrottle")
+        let receiverBase = tempDir.appendingPathComponent("ReceiverThrottle")
+
+        let sender = FileTransferPipeline(
+            baseDirectory: senderBase,
+            currentDeviceId: "sender-throttle",
+            currentDeviceName: "Sender Mac"
+        )
+        let receiver = FileTransferPipeline(
+            baseDirectory: receiverBase,
+            currentDeviceId: "receiver-throttle",
+            currentDeviceName: "Receiver Mac"
+        )
+
+        let fileSize = 5 * 1024 * 1024 // 20 chunks of 256KB
+        let testFile = try createTestFile(named: "throttle_5mb.bin", size: fileSize)
+        let messageId = UUID()
+
+        actor ProgressRecorder {
+            var senderProgressBytes: [Int64] = []
+            var receiverProgressBytes: [Int64] = []
+            var receiverCompleted = false
+
+            func recordSender(_ bytes: Int64) { senderProgressBytes.append(bytes) }
+            func recordReceiver(_ bytes: Int64) { receiverProgressBytes.append(bytes) }
+            func markReceiverCompleted() { receiverCompleted = true }
+        }
+
+        let recorder = ProgressRecorder()
+        await sender.addObserver { event in
+            if case .progress(_, let bytes, _) = event {
+                Task { await recorder.recordSender(bytes) }
+            }
+        }
+        await receiver.addObserver { event in
+            switch event {
+            case .progress(_, let bytes, _):
+                Task { await recorder.recordReceiver(bytes) }
+            case .completed:
+                Task { await recorder.markReceiverCompleted() }
+            default:
+                break
+            }
+        }
+
+        _ = try await sender.enqueueSend(
+            fileURL: testFile,
+            messageId: messageId,
+            to: "receiver-throttle",
+            frameSender: { frame in
+                try await receiver.handleIncomingFrame(frame)
+            }
+        )
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let senderEvents = await recorder.senderProgressBytes
+        let receiverEvents = await recorder.receiverProgressBytes
+        let receiverDone = await recorder.receiverCompleted
+
+        XCTAssertTrue(receiverDone, "接收端应完成文件落盘并广播 .completed")
+        XCTAssertTrue(senderEvents.contains(Int64(fileSize)), "发送端节流后仍必须包含 100% 终态进度")
+        XCTAssertTrue(receiverEvents.contains(Int64(fileSize)), "接收端节流后仍必须包含 100% 终态进度")
+        XCTAssertLessThan(senderEvents.count, 20, "发送端 20 个分块经 80ms 节流后应远小于 20 次进度广播")
+        XCTAssertLessThan(receiverEvents.count, 20, "接收端 20 个分块经 80ms 节流后应远小于 20 次进度广播")
+    }
 }

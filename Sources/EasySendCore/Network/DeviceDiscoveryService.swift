@@ -1173,7 +1173,12 @@ public final class DeviceDiscoveryService: ObservableObject {
                     sessionId: sessionId,
                     to: targetDeviceId
                 ) { frame in
-                    try await peerConn.send(frame: frame)
+                    if frame.type == .fileChunk {
+                        try await peerConn.sendPipelined(frame: frame, maxInFlight: 4)
+                    } else {
+                        try await peerConn.flushPipelinedSends()
+                        try await peerConn.send(frame: frame)
+                    }
                 }
             } catch {
                 samplingTask.cancel()
@@ -1714,21 +1719,30 @@ public final class DeviceDiscoveryService: ObservableObject {
             }
         }
 
-        // 构建独占串行帧消费通道，彻底防止大文件 256KB 分块与协同帧在并发 Task 中乱序竞争
+        // 启用接收端水位背压，防止高速传输时帧队列无限积压占用内存
+        peerConn.setReceiveBackpressureEnabled(true)
+
+        // 构建后台独占串行帧消费通道：将 256KB 文件分块与落盘 I/O 彻底脱离 @MainActor，
+        // 防止主线程卡顿引发队列雪崩，同时严格保证单连接 FIFO 顺序
         var frameContinuationBox: AsyncStream<(EasyFrame, CFAbsoluteTime)>.Continuation?
         let frameStream = AsyncStream<(EasyFrame, CFAbsoluteTime)> { continuation in
             frameContinuationBox = continuation
         }
         guard let frameContinuation = frameContinuationBox else { return }
-        let frameProcessingTask = Task { @MainActor [weak self, weak peerConn] in
+        let pipeline = self.fileTransferPipeline
+        let logger = self.logger
+        let frameProcessingTask = Task.detached(priority: .userInitiated) { [weak self, weak peerConn] in
             var queueSampleStart = CFAbsoluteTimeGetCurrent()
             var queueDelaySumMs = 0.0
             var queueDelayMaxMs = 0.0
             var queueChunkCount = 0
 
             for await (frame, enqueuedAt) in frameStream {
-                guard let self, let peerConn else { break }
-                if frame.type == .fileChunk {
+                guard let peerConn else { break }
+                defer { peerConn.markFrameConsumed() }
+
+                switch frame.type {
+                case .fileChunk:
                     let delayMs = max(0.0, (CFAbsoluteTimeGetCurrent() - enqueuedAt) * 1000.0)
                     queueDelaySumMs += delayMs
                     if delayMs > queueDelayMaxMs {
@@ -1756,10 +1770,34 @@ public final class DeviceDiscoveryService: ObservableObject {
                         queueDelayMaxMs = 0.0
                         queueChunkCount = 0
                     }
-                }
-                await self.handleReceivedFrame(frame, from: peerConn, boundBox: boundBox)
-                if let boundId = boundBox.deviceId {
-                    self.registerActiveConnection(peerConn, for: boundId, connectionId: connectionId)
+                    do {
+                        try await pipeline.handleIncomingFrame(frame)
+                    } catch {
+                        logger.error("处理文件分块帧失败: \(error.localizedDescription)")
+                    }
+
+                case .fileTransferComplete, .fileCancel:
+                    do {
+                        try await pipeline.handleIncomingFrame(frame)
+                    } catch {
+                        logger.error("处理文件控制帧失败: \(error.localizedDescription)")
+                    }
+
+                default:
+                    guard let self else { break }
+                    let shouldForwardToPipeline = await self.handleMainActorFrame(
+                        frame,
+                        from: peerConn,
+                        boundBox: boundBox,
+                        connectionId: connectionId
+                    )
+                    if shouldForwardToPipeline {
+                        do {
+                            try await pipeline.handleIncomingFrame(frame)
+                        } catch {
+                            logger.error("处理文件预检帧失败: \(error.localizedDescription)")
+                        }
+                    }
                 }
             }
         }
@@ -1827,40 +1865,46 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
     }
 
-    private func handleReceivedFrame(
+    /// 处理必须在 `@MainActor` 执行的控制/协同帧（CRDT、文件预检授权与连接绑定）
+    /// - Returns: 若为通过授权校验的 `.fileTransferPreflight` 帧，返回 `true` 以便在后台串行循环继续交给 `FileTransferPipeline`
+    private func handleMainActorFrame(
         _ frame: EasyFrame,
         from peerConn: PeerConnection,
-        boundBox: BoundDeviceBox
-    ) async {
+        boundBox: BoundDeviceBox,
+        connectionId: UUID?
+    ) async -> Bool {
         switch frame.type {
         case .crdtSyncDelta:
             guard let delta = try? JSONDecoder().decode(OperationDelta.self, from: frame.payload) else {
                 logger.warning("解码 CRDT 增量帧失败")
-                return
+                return false
             }
-            guard delta.peerDeviceId != currentDeviceId else { return }
+            guard delta.peerDeviceId != currentDeviceId else { return false }
             guard AuthorizedDeviceManager.shared.isAuthorized(deviceId: delta.peerDeviceId) else {
                 logger.warning("已拦截未授权设备「\(delta.peerDeviceId)」的实时画板协同请求")
-                return
+                return false
             }
             boundBox.deviceId = delta.peerDeviceId
+            registerActiveConnection(peerConn, for: delta.peerDeviceId, connectionId: connectionId)
             let didChangeText = crdtEngine.applyRemote(delta: delta)
             scheduleLiveBoardPersistence()
             if didChangeText {
                 NotificationCenter.default.post(name: .liveBoardTextUpdated, object: crdtEngine.currentText)
             }
+            return false
 
         case .crdtSyncState:
             guard let syncPayload = try? JSONDecoder().decode(LiveBoardStateSyncPayload.self, from: frame.payload) else {
                 logger.warning("解码 CRDT 全量状态帧失败")
-                return
+                return false
             }
-            guard syncPayload.senderDeviceId != currentDeviceId else { return }
+            guard syncPayload.senderDeviceId != currentDeviceId else { return false }
             guard AuthorizedDeviceManager.shared.isAuthorized(deviceId: syncPayload.senderDeviceId) else {
                 logger.warning("已拦截未授权设备「\(syncPayload.senderDeviceId)」的实时画板状态同步")
-                return
+                return false
             }
             boundBox.deviceId = syncPayload.senderDeviceId
+            registerActiveConnection(peerConn, for: syncPayload.senderDeviceId, connectionId: connectionId)
             let mergeResult = crdtEngine.merge(remoteState: syncPayload.state)
             if mergeResult.didChangeText {
                 scheduleLiveBoardPersistence(immediate: true)
@@ -1882,6 +1926,7 @@ public final class DeviceDiscoveryService: ObservableObject {
                     }
                 }
             }
+            return false
 
         case .fileTransferPreflight:
             if let payload = try? JSONDecoder().decode(FileTransferDTO.FileStartPayload.self, from: frame.payload) {
@@ -1892,7 +1937,7 @@ public final class DeviceDiscoveryService: ObservableObject {
                         event: "transfer.recv_blocked_unauth",
                         fields: [("peer", DiagnosticLogger.shortId(payload.senderDeviceId))]
                     )
-                    return
+                    return false
                 }
                 let snap = peerConn.currentLinkSnapshot
                 var recvInitFields: [(String, String)] = [
@@ -1910,23 +1955,13 @@ public final class DeviceDiscoveryService: ObservableObject {
                     fields: recvInitFields
                 )
                 boundBox.deviceId = payload.senderDeviceId
-                activeConnections[payload.senderDeviceId] = peerConn
-                if payload.senderDeviceId.count > 8 {
-                    activeConnections[String(payload.senderDeviceId.prefix(8))] = peerConn
-                }
+                registerActiveConnection(peerConn, for: payload.senderDeviceId, connectionId: connectionId)
+                return true
             }
-            do {
-                try await fileTransferPipeline.handleIncomingFrame(frame)
-            } catch {
-                logger.error("处理文件预检帧失败: \(error.localizedDescription)")
-            }
+            return false
 
         default:
-            do {
-                try await fileTransferPipeline.handleIncomingFrame(frame)
-            } catch {
-                logger.error("处理文件传输帧失败: \(error.localizedDescription)")
-            }
+            return true
         }
     }
 
