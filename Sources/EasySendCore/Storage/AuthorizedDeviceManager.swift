@@ -1,6 +1,11 @@
 import Combine
 import Foundation
 
+public extension Notification.Name {
+    /// 已授权设备被吊销时发出（仅 `AuthorizedDeviceManager.shared` 派发，object 为被吊销的 deviceId）
+    static let authorizedDeviceRevoked = Notification.Name("com.easysend.authorizedDeviceRevoked")
+}
+
 /// 已授权设备管理器 (基于 ObservableObject，支持响应式更新与沙盒持久化存储)
 @MainActor
 public final class AuthorizedDeviceManager: ObservableObject {
@@ -209,6 +214,9 @@ public final class AuthorizedDeviceManager: ObservableObject {
             event: "pairing.revoked",
             fields: [("peer", DiagnosticLogger.shortId(deviceId))]
         )
+        if self === Self.shared {
+            NotificationCenter.default.post(name: .authorizedDeviceRevoked, object: deviceId)
+        }
     }
 
     /// 清空所有授权缓存

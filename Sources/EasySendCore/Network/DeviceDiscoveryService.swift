@@ -135,18 +135,29 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
     }
 
-    /// 活跃的对端连接缓存 [deviceId: PeerConnection]
+    /// 活跃的对端连接缓存 [deviceId: PeerConnection]（仅存放已就绪 .ready 连接）
     public private(set) var activeConnections: [String: PeerConnection] = [:]
+    /// 正在建立握手中的出站连接缓存 [deviceId: PeerConnection]（避免并发重复握手，失败/超时立即清除不污染 activeConnections）
+    internal private(set) var inFlightConnections: [String: PeerConnection] = [:]
     /// 暂存尚未识别设备身份的进站连接，防止被 ARC 立即释放
     private var pendingConnections: [UUID: PeerConnection] = [:]
 
     private var advertiser: BonjourAdvertiser?
     private var browser: BonjourBrowser?
+    private var advertiserGeneration: UInt64 = 0
+    private var browserGeneration: UInt64 = 0
     private var endpointMap: [String: NWEndpoint] = [:]
     private var pathMonitor: NWPathMonitor?
     private let pathMonitorQueue = DispatchQueue(label: "com.easysend.pathmonitor.queue")
     private var lastPathFingerprint: NetworkPathFingerprint?
     private var networkRecoveryTask: Task<Void, Never>?
+    private var wasRunningBeforeSleep: Bool = false
+    private var wakeRecoveryTask: Task<Void, Never>?
+    #if os(macOS)
+    private var workspaceSleepObserver: NSObjectProtocol?
+    private var workspaceWakeObserver: NSObjectProtocol?
+    #endif
+    private var deviceRevokedObserver: NSObjectProtocol?
     private let presenceTracker = OnlinePresenceTracker(offlineGracePeriod: 4.0)
     private var liveBoardSaveTask: Task<Void, Never>?
     private var liveBoardBroadcastTail: Task<Void, Never>?
@@ -228,23 +239,90 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
 
         #if os(macOS)
-        // 监听 Mac 睡眠唤醒，自动恢复局域网组播发现
-        NotificationCenter.default.addObserver(
+        // 监听 Mac 系统真正休眠与唤醒（必须注册在 NSWorkspace.shared.notificationCenter）
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceSleepObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWillSleep()
+            }
+        }
+        workspaceWakeObserver = workspaceCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                DiagnosticLogger.shared.info(category: .lifecycle, event: "life.mac_wake")
-                self?.restart()
+                self?.handleSystemDidWake()
             }
         }
         #endif
+
+        // 监听已授权设备吊销事件，同步关闭并清理该对端连接
+        deviceRevokedObserver = NotificationCenter.default.addObserver(
+            forName: .authorizedDeviceRevoked,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let deviceId = notification.object as? String else { return }
+            Task { @MainActor [weak self] in
+                self?.disconnectPeer(deviceId: deviceId)
+            }
+        }
+    }
+
+    /// 处理 macOS 系统进入睡眠：暂停广播与探测，避免合盖 DarkWake 期间反复超时建连毒化连接池
+    internal func handleSystemWillSleep() {
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+        DiagnosticLogger.shared.info(
+            category: .lifecycle,
+            event: "life.mac_sleep",
+            fields: [("wasRunning", "\(isRunning)")]
+        )
+        if isRunning {
+            wasRunningBeforeSleep = true
+            scheduleLiveBoardPersistence(immediate: true)
+            stop()
+        }
+    }
+
+    /// 处理 macOS 系统唤醒：等待网卡就绪缓冲后重建监听与扫描（若休眠前已手动停止则不误启动）
+    internal func handleSystemDidWake(recoveryDelay: TimeInterval = 0.8) {
+        DiagnosticLogger.shared.info(
+            category: .lifecycle,
+            event: "life.mac_wake",
+            fields: [
+                ("wasRunningBeforeSleep", "\(wasRunningBeforeSleep)"),
+                ("isRunning", "\(isRunning)")
+            ]
+        )
+        guard wasRunningBeforeSleep || isRunning else { return }
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = Task { @MainActor [weak self] in
+            let nanoseconds = UInt64(max(0, recoveryDelay) * 1_000_000_000)
+            if nanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.wakeRecoveryTask = nil
+            if self.isRunning {
+                self.wasRunningBeforeSleep = false
+                self.restart()
+            } else if self.wasRunningBeforeSleep {
+                self.wasRunningBeforeSleep = false
+                self.start()
+            }
+        }
     }
 
     /// 启动局域网 Bonjour 广播与周边设备监听
     public func start() {
         guard !isRunning else { return }
+        wasRunningBeforeSleep = false
         isRunning = true
         isNetworkRestricted = false
         statusMessage = "正在启动发现服务..."
@@ -264,15 +342,24 @@ public final class DeviceDiscoveryService: ObservableObject {
     }
 
     private func startAdvertiser() {
+        advertiser?.stopAdvertising()
+        advertiser = nil
+        advertiserGeneration &+= 1
+        let gen = advertiserGeneration
+
         let adv = BonjourAdvertiser(
             onNewConnection: { [weak self] connection in
                 Task { @MainActor [weak self] in
-                    self?.handleIncomingConnection(connection)
+                    guard let self, self.isRunning, self.advertiserGeneration == gen else {
+                        connection.cancel()
+                        return
+                    }
+                    self.handleIncomingConnection(connection)
                 }
             },
             onStateChanged: { [weak self] state in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRunning else { return }
+                    guard let self, self.isRunning, self.advertiserGeneration == gen else { return }
                     switch state {
                     case .ready:
                         self.isNetworkRestricted = false
@@ -291,7 +378,7 @@ public final class DeviceDiscoveryService: ObservableObject {
                         } else {
                             self.logger.warning("Bonjour 广播异常，1秒后尝试自动恢复: \(error.localizedDescription)")
                             try? await Task.sleep(nanoseconds: 1_000_000_000)
-                            if self.isRunning {
+                            if self.isRunning && self.advertiserGeneration == gen {
                                 self.restart()
                             }
                         }
@@ -315,10 +402,15 @@ public final class DeviceDiscoveryService: ObservableObject {
     }
 
     private func startBrowser() {
+        browser?.stopBrowsing()
+        browser = nil
+        browserGeneration &+= 1
+        let gen = browserGeneration
+
         let brw = BonjourBrowser(
             onDevicesUpdated: { [weak self] devices, endpoints in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRunning else { return }
+                    guard let self, self.isRunning, self.browserGeneration == gen else { return }
                     if self.isNetworkRestricted {
                         self.isNetworkRestricted = false
                     }
@@ -344,7 +436,7 @@ public final class DeviceDiscoveryService: ObservableObject {
             },
             onStateChanged: { [weak self] state in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRunning else { return }
+                    guard let self, self.isRunning, self.browserGeneration == gen else { return }
                     switch state {
                     case .ready:
                         self.isNetworkRestricted = false
@@ -363,7 +455,7 @@ public final class DeviceDiscoveryService: ObservableObject {
                         } else {
                             self.logger.warning("Bonjour 扫描异常，1秒后尝试自动恢复: \(error.localizedDescription)")
                             try? await Task.sleep(nanoseconds: 1_000_000_000)
-                            if self.isRunning {
+                            if self.isRunning && self.browserGeneration == gen {
                                 self.restart()
                             }
                         }
@@ -443,16 +535,20 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
     }
 
-    private func recoverDiscoveryAfterNetworkChange(reason: String) {
+    internal func recoverDiscoveryAfterNetworkChange(reason: String) {
         guard isRunning else { return }
         logger.info("触发温和网络发现恢复，原因: \(reason)")
 
-        let staleEntries = activeConnections.filter { !$0.value.isValid || !$0.value.isViable }
+        let staleEntries = activeConnections.filter { !$0.value.isReady || !$0.value.isViable }
         var staleConnections: [ObjectIdentifier: PeerConnection] = [:]
         for (key, conn) in staleEntries {
             activeConnections.removeValue(forKey: key)
             staleConnections[ObjectIdentifier(conn)] = conn
         }
+        for (_, conn) in inFlightConnections {
+            staleConnections[ObjectIdentifier(conn)] = conn
+        }
+        inFlightConnections.removeAll()
         for conn in staleConnections.values {
             conn.close()
         }
@@ -532,12 +628,16 @@ public final class DeviceDiscoveryService: ObservableObject {
         #endif
         guard isRunning else { return }
         isRunning = false
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
         pathMonitor?.cancel()
         pathMonitor = nil
         lastPathFingerprint = nil
         presenceTracker.reset()
+        advertiserGeneration &+= 1
+        browserGeneration &+= 1
         advertiser?.stopAdvertising()
         advertiser = nil
         browser?.stopBrowsing()
@@ -545,14 +645,22 @@ public final class DeviceDiscoveryService: ObservableObject {
         nearbyDevices.removeAll()
         endpointMap.removeAll()
 
+        var allConnectionsToClose: [ObjectIdentifier: PeerConnection] = [:]
         for conn in activeConnections.values {
-            conn.close()
+            allConnectionsToClose[ObjectIdentifier(conn)] = conn
+        }
+        for conn in inFlightConnections.values {
+            allConnectionsToClose[ObjectIdentifier(conn)] = conn
         }
         for conn in pendingConnections.values {
-            conn.close()
+            allConnectionsToClose[ObjectIdentifier(conn)] = conn
         }
         activeConnections.removeAll()
+        inFlightConnections.removeAll()
         pendingConnections.removeAll()
+        for conn in allConnectionsToClose.values {
+            conn.close()
+        }
         pairingTarget = nil
         incomingPairingSession = nil
 
@@ -688,14 +796,29 @@ public final class DeviceDiscoveryService: ObservableObject {
         )
         pairingTarget = PairingTargetState(device: target, isVerifying: false, errorMessage: nil)
         do {
-            let conn = try await obtainConnection(for: target.id)
+            let (conn, wasReused) = try await obtainConnectionWithReuseFlag(for: target.id)
             let request = EasyMessage.pairingRequest(
                 id: UUID(),
                 senderDeviceId: currentDeviceId,
                 senderName: currentDeviceName,
                 senderType: currentDeviceType
             )
-            try await conn.send(message: request)
+            do {
+                try await conn.send(message: request)
+            } catch {
+                evictConnection(conn, for: target.id)
+                if wasReused {
+                    let freshConn = try await obtainConnection(for: target.id)
+                    do {
+                        try await freshConn.send(message: request)
+                    } catch let retryError {
+                        evictConnection(freshConn, for: target.id)
+                        throw retryError
+                    }
+                } else {
+                    throw error
+                }
+            }
             logger.info("已成功向「\(target.name)」发送配对请求")
         } catch {
             logger.error("向「\(target.name)」发起配对失败: \(error.localizedDescription)")
@@ -720,14 +843,29 @@ public final class DeviceDiscoveryService: ObservableObject {
         pairingTarget?.errorMessage = nil
 
         do {
-            let conn = try await obtainConnection(for: target.id)
+            let (conn, wasReused) = try await obtainConnectionWithReuseFlag(for: target.id)
             let verify = EasyMessage.pairingVerify(
                 id: UUID(),
                 senderDeviceId: currentDeviceId,
                 targetDeviceId: target.id,
                 code: code
             )
-            try await conn.send(message: verify)
+            do {
+                try await conn.send(message: verify)
+            } catch {
+                evictConnection(conn, for: target.id)
+                if wasReused {
+                    let freshConn = try await obtainConnection(for: target.id)
+                    do {
+                        try await freshConn.send(message: verify)
+                    } catch let retryError {
+                        evictConnection(freshConn, for: target.id)
+                        throw retryError
+                    }
+                } else {
+                    throw error
+                }
+            }
             logger.info("已提交 6 位授权码至「\(target.name)」等待核验")
         } catch {
             logger.error("向「\(target.name)」提交授权码失败: \(error.localizedDescription)")
@@ -789,7 +927,7 @@ public final class DeviceDiscoveryService: ObservableObject {
             throw EasySendError.unverifiedDeviceBlocked(deviceId: targetDeviceId)
         }
 
-        let peerConn = try await obtainConnection(for: targetDeviceId)
+        let (peerConn, wasReused) = try await obtainConnectionWithReuseFlag(for: targetDeviceId)
         let msgId = UUID()
         let now = Date()
 
@@ -818,38 +956,66 @@ public final class DeviceDiscoveryService: ObservableObject {
         let sendStart = CFAbsoluteTimeGetCurrent()
         do {
             try await peerConn.send(message: netMessage)
-            let sendMs = (CFAbsoluteTimeGetCurrent() - sendStart) * 1000.0
-            let snap = peerConn.currentLinkSnapshot
-            DiagnosticLogger.shared.info(
-                category: .connection,
-                event: "msg.send_ok",
-                fields: [
-                    ("peer", DiagnosticLogger.shortId(targetDeviceId)),
-                    ("chars", "\(text.count)"),
-                    ("conn", peerConn.connectionId),
-                    ("medium", snap.medium.rawValue),
-                    ("iface", snap.primaryInterfaceName),
-                    ("sendMs", String(format: "%.1f", sendMs))
-                ]
-            )
+            logMessageSendSuccess(targetDeviceId: targetDeviceId, chars: text.count, conn: peerConn, startedAt: sendStart)
         } catch {
-            let snap = peerConn.currentLinkSnapshot
-            DiagnosticLogger.shared.error(
-                category: .connection,
-                event: "msg.send_fail",
-                fields: [
-                    ("peer", DiagnosticLogger.shortId(targetDeviceId)),
-                    ("chars", "\(text.count)"),
-                    ("conn", peerConn.connectionId),
-                    ("medium", snap.medium.rawValue),
-                    ("iface", snap.primaryInterfaceName),
-                    ("err", error.localizedDescription)
-                ]
-            )
-            throw error
+            evictConnection(peerConn, for: targetDeviceId)
+            if wasReused {
+                let retryStart = CFAbsoluteTimeGetCurrent()
+                let freshConn: PeerConnection
+                do {
+                    freshConn = try await obtainConnection(for: targetDeviceId)
+                } catch let reconnectError {
+                    logMessageSendFailure(targetDeviceId: targetDeviceId, chars: text.count, conn: peerConn, error: reconnectError)
+                    throw reconnectError
+                }
+                do {
+                    try await freshConn.send(message: netMessage)
+                    logMessageSendSuccess(targetDeviceId: targetDeviceId, chars: text.count, conn: freshConn, startedAt: retryStart)
+                } catch let retryError {
+                    evictConnection(freshConn, for: targetDeviceId)
+                    logMessageSendFailure(targetDeviceId: targetDeviceId, chars: text.count, conn: freshConn, error: retryError)
+                    throw retryError
+                }
+            } else {
+                logMessageSendFailure(targetDeviceId: targetDeviceId, chars: text.count, conn: peerConn, error: error)
+                throw error
+            }
         }
         HapticFeedbackService.shared.triggerSuccessFeedback()
         logger.info("文本消息已成功发出至对端「\(targetDeviceId)」")
+    }
+
+    private func logMessageSendSuccess(targetDeviceId: String, chars: Int, conn: PeerConnection, startedAt: CFAbsoluteTime) {
+        let sendMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+        let snap = conn.currentLinkSnapshot
+        DiagnosticLogger.shared.info(
+            category: .connection,
+            event: "msg.send_ok",
+            fields: [
+                ("peer", DiagnosticLogger.shortId(targetDeviceId)),
+                ("chars", "\(chars)"),
+                ("conn", conn.connectionId),
+                ("medium", snap.medium.rawValue),
+                ("iface", snap.primaryInterfaceName),
+                ("sendMs", String(format: "%.1f", sendMs))
+            ]
+        )
+    }
+
+    private func logMessageSendFailure(targetDeviceId: String, chars: Int, conn: PeerConnection, error: Error) {
+        let snap = conn.currentLinkSnapshot
+        DiagnosticLogger.shared.error(
+            category: .connection,
+            event: "msg.send_fail",
+            fields: [
+                ("peer", DiagnosticLogger.shortId(targetDeviceId)),
+                ("chars", "\(chars)"),
+                ("conn", conn.connectionId),
+                ("medium", snap.medium.rawValue),
+                ("iface", snap.primaryInterfaceName),
+                ("err", error.localizedDescription)
+            ]
+        )
     }
 
     /// 向指定已授权设备流式发送本地文件或图片 (256KB 分块)
@@ -906,9 +1072,8 @@ public final class DeviceDiscoveryService: ObservableObject {
 
         let sidShort = DiagnosticLogger.shortId(sessionId.uuidString)
         let peerShort = DiagnosticLogger.shortId(targetDeviceId)
-        let hadHealthyConn = (activeConnections[targetDeviceId] ?? activeConnections.first(where: {
-            !targetDeviceId.isEmpty && ($0.key.hasPrefix(targetDeviceId) || targetDeviceId.hasPrefix($0.key))
-        })?.value)?.isValid ?? false
+        let hadHealthyConn = findConnection(for: targetDeviceId, in: activeConnections)
+            .map { $0.isReady && $0.isViable } ?? false
 
         do {
             let connectStart = CFAbsoluteTimeGetCurrent()
@@ -990,6 +1155,20 @@ public final class DeviceDiscoveryService: ObservableObject {
                         event: "transfer.tcp_final",
                         fields: fields
                     )
+                }
+                let shouldEvict: Bool
+                if let easyErr = error as? EasySendError {
+                    switch easyErr {
+                    case .transferAbortedCleaned, .securitySandboxDenied, .hardLimitExceeded:
+                        shouldEvict = false
+                    default:
+                        shouldEvict = true
+                    }
+                } else {
+                    shouldEvict = true
+                }
+                if shouldEvict {
+                    evictConnection(peerConn, for: targetDeviceId)
                 }
                 throw error
             }
@@ -1123,17 +1302,108 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
     }
 
-    private func evictConnection(_ conn: PeerConnection, for deviceId: String) {
-        if activeConnections[deviceId] === conn {
-            activeConnections.removeValue(forKey: deviceId)
+    private func findConnection(for deviceId: String, in map: [String: PeerConnection]) -> PeerConnection? {
+        if let exact = map[deviceId] {
+            return exact
         }
+        guard !deviceId.isEmpty else { return nil }
+        return map.first(where: { $0.key.hasPrefix(deviceId) || deviceId.hasPrefix($0.key) })?.value
+    }
+
+    private func storeConnection(_ conn: PeerConnection, for deviceId: String, in map: inout [String: PeerConnection]) {
+        map[deviceId] = conn
         if deviceId.count > 8 {
-            let shortId = String(deviceId.prefix(8))
-            if activeConnections[shortId] === conn {
-                activeConnections.removeValue(forKey: shortId)
+            map[String(deviceId.prefix(8))] = conn
+        }
+    }
+
+    @discardableResult
+    private func removeConnection(_ conn: PeerConnection, for deviceId: String, from map: inout [String: PeerConnection]) -> Bool {
+        var didRemove = false
+        let keysToRemove = map.compactMap { key, value -> String? in
+            guard value === conn else { return nil }
+            let matches = key == deviceId || (!deviceId.isEmpty && (key.hasPrefix(deviceId) || deviceId.hasPrefix(key)))
+            return matches ? key : nil
+        }
+        for key in keysToRemove {
+            map.removeValue(forKey: key)
+            didRemove = true
+        }
+        return didRemove
+    }
+
+    private func evictInFlightConnection(_ conn: PeerConnection, for deviceId: String) {
+        _ = removeConnection(conn, for: deviceId, from: &inFlightConnections)
+        conn.close()
+    }
+
+    private func evictConnection(_ conn: PeerConnection, for deviceId: String) {
+        _ = removeConnection(conn, for: deviceId, from: &activeConnections)
+        _ = removeConnection(conn, for: deviceId, from: &inFlightConnections)
+        conn.close()
+    }
+
+    /// 供单元测试注入连接池状态
+    internal func registerConnectionForTesting(_ conn: PeerConnection, for deviceId: String, inFlight: Bool) {
+        if inFlight {
+            storeConnection(conn, for: deviceId, in: &inFlightConnections)
+        } else {
+            storeConnection(conn, for: deviceId, in: &activeConnections)
+        }
+    }
+
+    /// 主动断开并清理指定设备的所有连接与在途会话（如吊销授信时调用）
+    internal func disconnectPeer(deviceId: String) {
+        guard !deviceId.isEmpty else { return }
+        var connectionsToClose: [ObjectIdentifier: PeerConnection] = [:]
+
+        let activeKeys = activeConnections.keys.filter {
+            $0 == deviceId || $0.hasPrefix(deviceId) || deviceId.hasPrefix($0)
+        }
+        for key in activeKeys {
+            if let conn = activeConnections.removeValue(forKey: key) {
+                connectionsToClose[ObjectIdentifier(conn)] = conn
             }
         }
-        conn.close()
+
+        let inFlightKeys = inFlightConnections.keys.filter {
+            $0 == deviceId || $0.hasPrefix(deviceId) || deviceId.hasPrefix($0)
+        }
+        for key in inFlightKeys {
+            if let conn = inFlightConnections.removeValue(forKey: key) {
+                connectionsToClose[ObjectIdentifier(conn)] = conn
+            }
+        }
+
+        for conn in connectionsToClose.values {
+            conn.close()
+        }
+
+        if let target = pairingTarget?.device,
+           (target.id == deviceId || target.id.hasPrefix(deviceId) || deviceId.hasPrefix(target.id)) {
+            pairingTarget = nil
+        }
+        if let session = incomingPairingSession,
+           (session.senderDeviceId == deviceId || session.senderDeviceId.hasPrefix(deviceId) || deviceId.hasPrefix(session.senderDeviceId)) {
+            incomingPairingSession = nil
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.fileTransferPipeline.cancelIncomingTransfers(from: deviceId)
+        }
+        reconcileOnlinePresenceWithCurrentState()
+
+        if !connectionsToClose.isEmpty {
+            DiagnosticLogger.shared.info(
+                category: .connection,
+                event: "conn.disconnected_on_revoke",
+                fields: [
+                    ("peer", DiagnosticLogger.shortId(deviceId)),
+                    ("count", "\(connectionsToClose.count)")
+                ]
+            )
+        }
     }
 
     private func scheduleLiveBoardPersistence(immediate: Bool = false) {
@@ -1236,30 +1506,65 @@ public final class DeviceDiscoveryService: ObservableObject {
 
     /// 获取或按需新建到指定设备的 TCP 链路
     public func obtainConnection(for deviceId: String) async throws -> PeerConnection {
-        if let existing = activeConnections[deviceId] ?? activeConnections.first(where: {
-            !deviceId.isEmpty && ($0.key.hasPrefix(deviceId) || deviceId.hasPrefix($0.key))
-        })?.value, existing.isValid {
-            if !existing.isReady {
-                try await existing.waitUntilReady(timeout: 5.0)
+        try await obtainConnectionWithReuseFlag(for: deviceId, timeout: 5.0).connection
+    }
+
+    /// 供内部与测试指定建连超时阈值
+    internal func obtainConnection(for deviceId: String, timeout: TimeInterval) async throws -> PeerConnection {
+        try await obtainConnectionWithReuseFlag(for: deviceId, timeout: timeout).connection
+    }
+
+    private func obtainConnectionWithReuseFlag(
+        for deviceId: String,
+        timeout: TimeInterval = 5.0
+    ) async throws -> (connection: PeerConnection, wasReused: Bool) {
+        // 1. 仅复用已就绪且路径可用的活跃连接；若命中僵尸/非就绪连接则立即淘汰
+        if let existing = findConnection(for: deviceId, in: activeConnections) {
+            if existing.isReady && existing.isViable {
+                let snap = existing.currentLinkSnapshot
+                DiagnosticLogger.shared.debug(
+                    category: .connection,
+                    event: "conn.reuse",
+                    fields: [
+                        ("peer", DiagnosticLogger.shortId(deviceId)),
+                        ("conn", existing.connectionId),
+                        ("ageSec", String(format: "%.1f", Date().timeIntervalSince(existing.createdAt))),
+                        ("medium", snap.medium.rawValue),
+                        ("iface", snap.primaryInterfaceName),
+                        ("remote", snap.remoteEndpoint),
+                        ("betterPath", "\(existing.didSeeBetterPath)")
+                    ]
+                )
+                return (existing, true)
+            } else {
+                evictConnection(existing, for: deviceId)
             }
-            let snap = existing.currentLinkSnapshot
-            DiagnosticLogger.shared.debug(
-                category: .connection,
-                event: "conn.reuse",
-                fields: [
-                    ("peer", DiagnosticLogger.shortId(deviceId)),
-                    ("conn", existing.connectionId),
-                    ("ageSec", String(format: "%.1f", Date().timeIntervalSince(existing.createdAt))),
-                    ("medium", snap.medium.rawValue),
-                    ("iface", snap.primaryInterfaceName),
-                    ("remote", snap.remoteEndpoint),
-                    ("betterPath", "\(existing.didSeeBetterPath)")
-                ]
-            )
-            return existing
         }
 
-        // 1. 优先使用 Bonjour 解析出的原生 NWEndpoint (支持点对点 AWDL/局域网动态端口)
+        // 2. 并发建连去重：若已有在途握手连接且仍有效，等待同一握手完成
+        if let pending = findConnection(for: deviceId, in: inFlightConnections) {
+            if pending.isValid {
+                do {
+                    try await pending.waitUntilReady(timeout: timeout)
+                    guard isRunning, pending.isReady, pending.isViable else {
+                        evictInFlightConnection(pending, for: deviceId)
+                        throw NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接未就绪"])
+                    }
+                    _ = removeConnection(pending, for: deviceId, from: &inFlightConnections)
+                    if findConnection(for: deviceId, in: activeConnections) == nil {
+                        storeConnection(pending, for: deviceId, in: &activeConnections)
+                    }
+                    return (pending, false)
+                } catch {
+                    evictInFlightConnection(pending, for: deviceId)
+                    throw error
+                }
+            } else {
+                evictInFlightConnection(pending, for: deviceId)
+            }
+        }
+
+        // 3. 优先使用 Bonjour 解析出的原生 NWEndpoint (支持点对点 AWDL/局域网动态端口)
         let nwConn: NWConnection
         let connSource: String
         let targetDesc: String
@@ -1273,7 +1578,7 @@ public final class DeviceDiscoveryService: ObservableObject {
             connSource = "bonjour_endpoint"
             targetDesc = NetworkDiagnostics.describeEndpoint(endpoint)
         } else if let ip = fallbackIP, let targetPort = fallbackPort, targetPort > 0 {
-            // 2. 降级使用探知到的局域网 IP 与探测端口 (动态端口，非硬编码 52026)
+            // 降级使用探知到的局域网 IP 与探测端口 (动态端口，非硬编码 52026)
             let host = NWEndpoint.Host(ip)
             let port = NWEndpoint.Port(rawValue: targetPort) ?? .init(integerLiteral: targetPort)
             let params = BonjourAdvertiser.makeNetworkParameters()
@@ -1301,14 +1606,17 @@ public final class DeviceDiscoveryService: ObservableObject {
                 ("target", targetDesc)
             ]
         )
-        activeConnections[deviceId] = peerConn
-        if deviceId.count > 8 {
-            activeConnections[String(deviceId.prefix(8))] = peerConn
-        }
+        storeConnection(peerConn, for: deviceId, in: &inFlightConnections)
         setupPeerConnectionHandlers(peerConn, deviceId: deviceId)
         peerConn.start()
         do {
-            try await peerConn.waitUntilReady(timeout: 5.0)
+            try await peerConn.waitUntilReady(timeout: timeout)
+            _ = removeConnection(peerConn, for: deviceId, from: &inFlightConnections)
+            guard isRunning, peerConn.isReady, peerConn.isViable else {
+                peerConn.close()
+                throw NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接未就绪"])
+            }
+            storeConnection(peerConn, for: deviceId, in: &activeConnections)
             let connectMs = (CFAbsoluteTimeGetCurrent() - connectStart) * 1000.0
             let snap = peerConn.currentLinkSnapshot
             DiagnosticLogger.shared.info(
@@ -1322,8 +1630,9 @@ public final class DeviceDiscoveryService: ObservableObject {
                     ("iface", snap.primaryInterfaceName)
                 ]
             )
-            return peerConn
+            return (peerConn, false)
         } catch {
+            evictInFlightConnection(peerConn, for: deviceId)
             DiagnosticLogger.shared.error(
                 category: .connection,
                 event: "conn.create_fail",
@@ -1423,27 +1732,22 @@ public final class DeviceDiscoveryService: ObservableObject {
             Task { @MainActor [weak self, weak peerConn] in
                 guard let self else { return }
                 if let id = boundBox.deviceId {
-                    let wasCurrentConn: Bool
+                    let wasActiveMatch: Bool
                     if let peerConn {
-                        let isExactMatch = self.activeConnections[id] === peerConn
-                        if isExactMatch {
-                            self.activeConnections.removeValue(forKey: id)
-                        }
+                        _ = self.removeConnection(peerConn, for: id, from: &self.inFlightConnections)
+                        wasActiveMatch = self.removeConnection(peerConn, for: id, from: &self.activeConnections)
+                    } else {
+                        let hadActive = self.findConnection(for: id, in: self.activeConnections) != nil
+                        self.activeConnections.removeValue(forKey: id)
+                        self.inFlightConnections.removeValue(forKey: id)
                         if id.count > 8 {
                             let shortId = String(id.prefix(8))
-                            if self.activeConnections[shortId] === peerConn {
-                                self.activeConnections.removeValue(forKey: shortId)
-                            }
+                            self.activeConnections.removeValue(forKey: shortId)
+                            self.inFlightConnections.removeValue(forKey: shortId)
                         }
-                        wasCurrentConn = isExactMatch || self.activeConnections[id] == nil
-                    } else {
-                        self.activeConnections.removeValue(forKey: id)
-                        if id.count > 8 {
-                            self.activeConnections.removeValue(forKey: String(id.prefix(8)))
-                        }
-                        wasCurrentConn = true
+                        wasActiveMatch = hadActive
                     }
-                    if wasCurrentConn {
+                    if wasActiveMatch {
                         await self.fileTransferPipeline.cancelIncomingTransfers(from: id)
                         DiagnosticLogger.shared.info(
                             category: .connection,
@@ -1454,8 +1758,8 @@ public final class DeviceDiscoveryService: ObservableObject {
                             ]
                         )
                         self.logger.info("设备「\(id)」连接断开，已移除连接池并清理未完成碎片")
+                        self.reconcileOnlinePresenceWithCurrentState()
                     }
-                    self.reconcileOnlinePresenceWithCurrentState()
                 }
                 if let cid = connectionId {
                     self.pendingConnections.removeValue(forKey: cid)
