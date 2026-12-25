@@ -341,4 +341,191 @@ final class NetworkResilienceTests: XCTestCase {
         XCTAssertFalse(service.isRunning, "休眠前已手动停止的服务在唤醒后不应误启动")
     }
     #endif
+
+    private final class LoopbackStateBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: T
+        init(_ value: T) { self.value = value }
+        func withLock<R>(_ body: (inout T) -> R) -> R {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&value)
+        }
+    }
+
+    private static func makeReadyLoopbackPeerConnection() async throws -> (NWListener, PeerConnection, PeerConnection) {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        let queue = DispatchQueue(label: "com.easysend.tests.loopback")
+
+        let serverConnBox = LoopbackStateBox<(NWConnection?, CheckedContinuation<NWConnection, Error>?)>((nil, nil))
+        listener.newConnectionHandler = { conn in
+            let cont: CheckedContinuation<NWConnection, Error>? = serverConnBox.withLock { state in
+                if let c = state.1 {
+                    state.1 = nil
+                    return c
+                } else {
+                    state.0 = conn
+                    return nil
+                }
+            }
+            cont?.resume(returning: conn)
+        }
+
+        let port: NWEndpoint.Port = try await withCheckedThrowingContinuation { continuation in
+            let resumedBox = LoopbackStateBox(false)
+            listener.stateUpdateHandler = { state in
+                let shouldResume = resumedBox.withLock { resumed -> Bool in
+                    if resumed { return false }
+                    switch state {
+                    case .ready:
+                        if listener.port != nil {
+                            resumed = true
+                            return true
+                        }
+                        return false
+                    case .failed:
+                        resumed = true
+                        return true
+                    default:
+                        return false
+                    }
+                }
+                guard shouldResume else { return }
+                switch state {
+                case .ready:
+                    if let listenerPort = listener.port {
+                        continuation.resume(returning: listenerPort)
+                    }
+                case .failed(let err):
+                    continuation.resume(throwing: err)
+                default:
+                    break
+                }
+            }
+            listener.start(queue: queue)
+        }
+
+        let clientNWConn = NWConnection(host: .ipv4(.loopback), port: port, using: .tcp)
+        let clientPeer = PeerConnection(connection: clientNWConn, direction: "outbound")
+        clientPeer.start()
+        try await clientPeer.waitUntilReady(timeout: 3.0)
+
+        let serverNWConn: NWConnection = try await withCheckedThrowingContinuation { continuation in
+            let buffered: NWConnection? = serverConnBox.withLock { state in
+                if let existing = state.0 {
+                    state.0 = nil
+                    return existing
+                } else {
+                    state.1 = continuation
+                    return nil
+                }
+            }
+            if let buffered {
+                continuation.resume(returning: buffered)
+            }
+        }
+        let serverPeer = PeerConnection(connection: serverNWConn, direction: "inbound")
+        serverPeer.start()
+        try await serverPeer.waitUntilReady(timeout: 3.0)
+
+        return (listener, clientPeer, serverPeer)
+    }
+
+    @MainActor
+    func testRegisterActiveConnectionMarksOfflineAuthorizedPeerOnline() async throws {
+        let service = DeviceDiscoveryService.shared
+        let manager = AuthorizedDeviceManager.shared
+        let deviceId = "INBOUND1-AAAA-BBBB-CCCC-DDDDEEEEFFFF"
+        manager.clearAll()
+        service.stop()
+        service.start()
+
+        let (listener, clientPeer, serverPeer) = try await Self.makeReadyLoopbackPeerConnection()
+        defer {
+            clientPeer.close()
+            serverPeer.close()
+            listener.cancel()
+            service.disconnectPeer(deviceId: deviceId)
+            manager.clearAll()
+            service.stop()
+        }
+
+        manager.authorize(id: deviceId, name: "Peer A", deviceType: .mac)
+        manager.updateDeviceStatus(deviceId: deviceId, isOnline: false)
+        XCTAssertFalse(manager.device(for: deviceId)?.isOnline ?? true)
+        XCTAssertTrue(service.nearbyDevices.isEmpty, "模拟 Bonjour 单向未发现对端")
+
+        XCTAssertTrue(serverPeer.isReady && serverPeer.isViable)
+        service.registerActiveConnection(serverPeer, for: deviceId)
+
+        XCTAssertTrue(
+            manager.device(for: deviceId)?.isOnline ?? false,
+            "健康入站连接入池后应立即兜底点亮已授权设备在线状态"
+        )
+    }
+
+    @MainActor
+    func testTriggerRescanKeepsHealthyActiveConnection() async throws {
+        let service = DeviceDiscoveryService.shared
+        let manager = AuthorizedDeviceManager.shared
+        let deviceId = "RESCAN01-AAAA-BBBB-CCCC-DDDDEEEEFFFF"
+        manager.clearAll()
+        service.stop()
+        service.start()
+
+        let (listener, clientPeer, serverPeer) = try await Self.makeReadyLoopbackPeerConnection()
+        defer {
+            clientPeer.close()
+            serverPeer.close()
+            listener.cancel()
+            service.disconnectPeer(deviceId: deviceId)
+            manager.clearAll()
+            service.stop()
+        }
+
+        manager.authorize(id: deviceId, name: "Peer Rescan", deviceType: .mac)
+        service.registerActiveConnection(serverPeer, for: deviceId)
+        XCTAssertTrue(service.activeConnections[deviceId] === serverPeer)
+
+        service.triggerRescan()
+        XCTAssertTrue(service.isRunning, "手动刷新应保持发现服务运行")
+        XCTAssertTrue(service.activeConnections[deviceId] === serverPeer, "手动刷新不应切断健康活跃连接")
+        XCTAssertTrue(serverPeer.isReady && serverPeer.isViable, "健康活跃连接在手动刷新后应保持可用")
+        XCTAssertTrue(manager.device(for: deviceId)?.isOnline ?? false, "设备在线状态应继续保持")
+    }
+
+    @MainActor
+    func testHandleDiscoveredDevicesUpdateReconcilesPresence() async throws {
+        let service = DeviceDiscoveryService.shared
+        let manager = AuthorizedDeviceManager.shared
+        let deviceId = "DISCOV01-AAAA-BBBB-CCCC-DDDDEEEEFFFF"
+        manager.clearAll()
+        service.stop()
+        service.start()
+        defer {
+            service.disconnectPeer(deviceId: deviceId)
+            manager.clearAll()
+            service.stop()
+        }
+
+        manager.authorize(id: deviceId, name: "Peer Disc", deviceType: .mac)
+        manager.updateDeviceStatus(deviceId: deviceId, isOnline: false)
+
+        let peer = PeerDevice(id: deviceId, name: "Peer Disc", deviceType: .mac, isOnline: true)
+        let ep = NWEndpoint.service(name: "Peer Disc@DISCOV01", type: BonjourAdvertiser.serviceType, domain: "local", interface: nil)
+
+        // 首次发现 -> 在线
+        service.handleDiscoveredDevicesUpdate([peer], endpoints: [deviceId: ep])
+        XCTAssertTrue(manager.device(for: deviceId)?.isOnline ?? false)
+        XCTAssertEqual(service.nearbyDevices.count, 1)
+
+        // 消失后立即重现（宽限期内仍在线，不应崩溃且状态保持）
+        service.handleDiscoveredDevicesUpdate([], endpoints: [:])
+        XCTAssertTrue(manager.device(for: deviceId)?.isOnline ?? false, "4s 宽限期内应暂保持在线")
+        service.handleDiscoveredDevicesUpdate([peer], endpoints: [deviceId: ep])
+        XCTAssertTrue(manager.device(for: deviceId)?.isOnline ?? false)
+        XCTAssertEqual(service.nearbyDevices.count, 1)
+    }
 }

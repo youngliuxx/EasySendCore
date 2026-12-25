@@ -147,6 +147,7 @@ public final class DeviceDiscoveryService: ObservableObject {
     private var advertiserGeneration: UInt64 = 0
     private var browserGeneration: UInt64 = 0
     private var endpointMap: [String: NWEndpoint] = [:]
+    private var previousDiscoveredIds: Set<String> = []
     private var pathMonitor: NWPathMonitor?
     private let pathMonitorQueue = DispatchQueue(label: "com.easysend.pathmonitor.queue")
     private var lastPathFingerprint: NetworkPathFingerprint?
@@ -414,24 +415,7 @@ public final class DeviceDiscoveryService: ObservableObject {
                     if self.isNetworkRestricted {
                         self.isNetworkRestricted = false
                     }
-                    if !Self.areDeviceListsVisuallyEqual(self.nearbyDevices, devices) {
-                        self.nearbyDevices = devices
-                    }
-                    self.endpointMap = endpoints
-
-                    let onlineIds = Set(devices.map { $0.id })
-                    var ipMap: [String: String] = [:]
-                    for device in devices {
-                        if let ip = device.ipAddress {
-                            ipMap[device.id] = ip
-                        }
-                    }
-                    self.reconcileOnlinePresence(discoveredIds: onlineIds, ipMap: ipMap)
-
-                    let nextStatus = devices.isEmpty ? "局域网待命 (未发现邻居)" : "已发现 \(devices.count) 台设备"
-                    if self.statusMessage != nextStatus {
-                        self.statusMessage = nextStatus
-                    }
+                    self.handleDiscoveredDevicesUpdate(devices, endpoints: endpoints)
                 }
             },
             onStateChanged: { [weak self] state in
@@ -566,16 +550,61 @@ public final class DeviceDiscoveryService: ObservableObject {
         startBrowser()
     }
 
-    private func reconcileOnlinePresence(discoveredIds: Set<String>, ipMap: [String: String]) {
+    internal func handleDiscoveredDevicesUpdate(_ devices: [PeerDevice], endpoints: [String: NWEndpoint]) {
+        if !Self.areDeviceListsVisuallyEqual(nearbyDevices, devices) {
+            nearbyDevices = devices
+        }
+        endpointMap = endpoints
+
+        let onlineIds = Set(devices.map { $0.id })
+        var ipMap: [String: String] = [:]
+        for device in devices {
+            if let ip = device.ipAddress {
+                ipMap[device.id] = ip
+            }
+        }
+
+        // 覆盖 4 秒离线宽限期内对端快速重启的场景：
+        // 若已授权设备从 Bonjour 中消失后重新出现，且当前无健康活跃连接，则主动触发一次轻量同步
+        let reappearedAuthorizedWithoutConn = AuthorizedDeviceManager.shared.authorizedDevices
+            .filter { dev in
+                guard OnlinePresenceTracker.matches(dev.id, in: onlineIds),
+                      !OnlinePresenceTracker.matches(dev.id, in: previousDiscoveredIds) else {
+                    return false
+                }
+                let conn = findConnection(for: dev.id, in: activeConnections)
+                return !(conn?.isReady == true && conn?.isViable == true)
+            }
+            .map { $0.id }
+
+        previousDiscoveredIds = onlineIds
+
+        let newlyOnlineIds = reconcileOnlinePresence(discoveredIds: onlineIds, ipMap: ipMap)
+        let extraSyncIds = reappearedAuthorizedWithoutConn.filter { !newlyOnlineIds.contains($0) }
+        if !extraSyncIds.isEmpty {
+            syncLiveBoardState(to: extraSyncIds)
+        }
+
+        let nextStatus = devices.isEmpty ? "局域网待命 (未发现邻居)" : "已发现 \(devices.count) 台设备"
+        if statusMessage != nextStatus {
+            statusMessage = nextStatus
+        }
+    }
+
+    @discardableResult
+    private func reconcileOnlinePresence(discoveredIds: Set<String>, ipMap: [String: String]) -> [String] {
         let healthyConnIds = Set(activeConnections.compactMap { ($0.value.isReady && $0.value.isViable) ? $0.key : nil })
+        var newlyOnlineIds: [String] = []
         presenceTracker.reconcile(
             discoveredIds: discoveredIds,
             healthyConnectionIds: healthyConnIds,
             ipMap: ipMap,
             manager: AuthorizedDeviceManager.shared
-        ) { [weak self] newlyOnlineIds in
-            self?.syncLiveBoardState(to: newlyOnlineIds)
+        ) { [weak self] ids in
+            newlyOnlineIds = ids
+            self?.syncLiveBoardState(to: ids)
         }
+        return newlyOnlineIds
     }
 
     private func reconcileOnlinePresenceWithCurrentState() {
@@ -644,6 +673,7 @@ public final class DeviceDiscoveryService: ObservableObject {
         browser = nil
         nearbyDevices.removeAll()
         endpointMap.removeAll()
+        previousDiscoveredIds.removeAll()
 
         var allConnectionsToClose: [ObjectIdentifier: PeerConnection] = [:]
         for conn in activeConnections.values {
@@ -765,8 +795,14 @@ public final class DeviceDiscoveryService: ObservableObject {
     public func triggerRescan() {
         isScanning = true
         DiagnosticLogger.shared.info(category: .discovery, event: "discovery.manual_rescan")
-        browser?.stopBrowsing()
-        browser?.startBrowsing(currentDeviceId: currentDeviceId)
+        if isRunning {
+            startAdvertiser()
+            startBrowser()
+            reconcileOnlinePresenceWithCurrentState()
+        } else {
+            browser?.stopBrowsing()
+            browser?.startBrowsing(currentDeviceId: currentDeviceId)
+        }
 
         Task {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -1553,6 +1589,9 @@ public final class DeviceDiscoveryService: ObservableObject {
                     _ = removeConnection(pending, for: deviceId, from: &inFlightConnections)
                     if findConnection(for: deviceId, in: activeConnections) == nil {
                         storeConnection(pending, for: deviceId, in: &activeConnections)
+                        if AuthorizedDeviceManager.shared.device(for: deviceId)?.isOnline == false {
+                            reconcileOnlinePresenceWithCurrentState()
+                        }
                     }
                     return (pending, false)
                 } catch {
@@ -1617,6 +1656,9 @@ public final class DeviceDiscoveryService: ObservableObject {
                 throw NSError(domain: "EasySend", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接未就绪"])
             }
             storeConnection(peerConn, for: deviceId, in: &activeConnections)
+            if AuthorizedDeviceManager.shared.device(for: deviceId)?.isOnline == false {
+                reconcileOnlinePresenceWithCurrentState()
+            }
             let connectMs = (CFAbsoluteTimeGetCurrent() - connectStart) * 1000.0
             let snap = peerConn.currentLinkSnapshot
             DiagnosticLogger.shared.info(
@@ -1727,6 +1769,7 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
 
         peerConn.onDisconnected = { [weak self, weak peerConn] in
+            let disconnectedConnId = peerConn?.connectionId ?? "none"
             frameContinuation.finish()
             frameProcessingTask.cancel()
             Task { @MainActor [weak self, weak peerConn] in
@@ -1754,7 +1797,7 @@ public final class DeviceDiscoveryService: ObservableObject {
                             event: "conn.removed_active",
                             fields: [
                                 ("peer", DiagnosticLogger.shortId(id)),
-                                ("conn", peerConn?.connectionId ?? "none")
+                                ("conn", disconnectedConnId)
                             ]
                         )
                         self.logger.info("设备「\(id)」连接断开，已移除连接池并清理未完成碎片")
@@ -1768,17 +1811,19 @@ public final class DeviceDiscoveryService: ObservableObject {
         }
     }
 
-    private func registerActiveConnection(
+    internal func registerActiveConnection(
         _ peerConn: PeerConnection,
         for deviceId: String,
-        connectionId: UUID?
+        connectionId: UUID? = nil
     ) {
-        activeConnections[deviceId] = peerConn
-        if deviceId.count > 8 {
-            activeConnections[String(deviceId.prefix(8))] = peerConn
-        }
+        let previousConn = findConnection(for: deviceId, in: activeConnections)
+        storeConnection(peerConn, for: deviceId, in: &activeConnections)
         if let cid = connectionId {
             pendingConnections.removeValue(forKey: cid)
+        }
+        if peerConn.isReady && peerConn.isViable,
+           (previousConn !== peerConn || AuthorizedDeviceManager.shared.device(for: deviceId)?.isOnline == false) {
+            reconcileOnlinePresenceWithCurrentState()
         }
     }
 
@@ -2057,13 +2102,7 @@ public final class DeviceDiscoveryService: ObservableObject {
             }
 
         case .text(let id, let text, let senderName, let senderDeviceId, let timestamp):
-            boundBox.deviceId = senderDeviceId
-            activeConnections[senderDeviceId] = peerConn
-            if senderDeviceId.count > 8 {
-                activeConnections[String(senderDeviceId.prefix(8))] = peerConn
-            }
-
-            // 剪贴板与入库防投毒拦截：未授权设备的消息一律阻断
+            // 剪贴板与入库防投毒拦截：未授权设备的消息一律阻断（且不绑定连接池）
             guard AuthorizedDeviceManager.shared.isAuthorized(deviceId: senderDeviceId) else {
                 logger.warning("已拦截未授权设备「\(senderName)」(\(senderDeviceId)) 的文本消息")
                 DiagnosticLogger.shared.warning(
@@ -2072,6 +2111,12 @@ public final class DeviceDiscoveryService: ObservableObject {
                     fields: [("peer", DiagnosticLogger.shortId(senderDeviceId))]
                 )
                 return
+            }
+
+            boundBox.deviceId = senderDeviceId
+            activeConnections[senderDeviceId] = peerConn
+            if senderDeviceId.count > 8 {
+                activeConnections[String(senderDeviceId.prefix(8))] = peerConn
             }
 
             let incomingMsg = ChatMessage(
